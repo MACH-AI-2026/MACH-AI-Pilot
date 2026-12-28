@@ -122,8 +122,16 @@ jobs:
             fi
             rid=$(printf '%s\n' "$rids" | grep -E '^[0-9]+$' | tail -1 || true)
             if [ -z "$rid" ]; then
-              if [ "$tests" = gruen ] && [ -z "$schutz" ]; then
-                echo "Noch kein Codex-Review fuer $sha - warte."; continue
+              # Ohne Befund antwortet Codex nicht mit einem Review, sondern mit einem Kommentar
+              # "Codex Review: Didn't find any major issues ... Reviewed commit: `<10 Zeichen SHA>`".
+              if ! sauber=$(gh api "repos/${GH_REPO}/issues/$n/comments" --paginate \
+                   --jq ".[] | select(.user.login==\"${CODEX_BOT}\" and .user.type==\"Bot\" and (.body | test(\"find any major issues\")) and (.body | contains(\"${sha:0:10}\"))) | .id"); then
+                echo "Codex-Kommentare nicht abrufbar - PR #$n bleibt unveraendert."; continue
+              fi
+              if ! grep -qE '^[0-9]+$' <<< "$sauber"; then
+                if [ "$tests" = gruen ] && [ -z "$schutz" ]; then
+                  echo "Noch kein Codex-Ergebnis fuer $sha - warte."; continue
+                fi
               fi
               befunde=0
             else
