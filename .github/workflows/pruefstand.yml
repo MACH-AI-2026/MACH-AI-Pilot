@@ -1,6 +1,10 @@
 # Prüfstand (Weck-Action) – MACH-AI-Pilot
-# Startet NUR per Zeitplan. Zeitplan-Läufe nutzen immer die Fassung auf main (geschützt per Ruleset);
+# Startet NUR per Zeitplan, alle 30 Minuten (Minute 7 und 37, nicht zur vollen Stunde).
+# Sparsam: Ohne PR in Pruefung/fertig und ohne fehlende Labels endet ein Lauf nach 3 Lesezugriffen,
+# ohne Klon und ohne Container. Geklont und getestet wird nur, wenn ein PR wirklich geprueft wird.
+# Zeitplan-Läufe nutzen immer die Fassung auf main (geschützt per Ruleset);
 # es gibt bewusst keinen manuellen Start (workflow_dispatch könnte eine Branch-Fassung starten).
+# NOTBREMSE wird unmittelbar vor JEDER einzelnen Schreiboperation geprueft (Funktion schreibe).
 # Kein Secret, keine KI, keine fremden Actions. Token-Rechte: nur Issues/PR-Labels und Kommentare.
 # Fremde Kommentare werden nicht ausgewertet: nur Reviews des Bots chatgpt-codex-connector[bot].
 # Grundsatz: Im Zweifel nichts freigeben (fail-closed) – bei API-Fehlern bleibt der Status unverändert.
@@ -8,7 +12,7 @@ name: Pruefstand
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "7,37 * * * *"
 
 permissions: {}
 
@@ -19,7 +23,7 @@ concurrency:
 jobs:
   pruefen:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: write
@@ -38,11 +42,20 @@ jobs:
             n=$(gh issue list --label NOTBREMSE --state open --json number --jq 'length') || return 0
             [ "$n" -gt 0 ]
           }
-          # 0) NOTBREMSE vor jeder Schreiboperation (API-Fehler gilt als "Bremse aktiv")
-          if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - keine Aenderungen."; exit 0; fi
+          # Jede einzelne Schreiboperation laeuft ueber schreibe(): unmittelbar davor wird die NOTBREMSE geprueft.
+          schreibe() {
+            if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - Abbruch vor: $1 $2"; exit 0; fi
+            gh "$@" >/dev/null
+          }
 
+          # 0) Nur lesen: Gibt es ueberhaupt etwas zu tun? (API-Fehler -> Abbruch ohne Aenderung)
+          fertig=$(gh pr list --state open --label status:fertig --json number --jq '.[].number')
+          prs=$(gh pr list --state open --label status:pruefung --json number --jq '.[].number')
+          vorhanden=$(gh label list --limit 200 --json name --jq '.[].name')
+          fehlend=""
           while IFS='|' read -r name farbe; do
-            gh label create "$name" --color "$farbe" --force >/dev/null
+            [ -z "$name" ] && continue
+            grep -qxF -- "$name" <<< "$vorhanden" || fehlend="$fehlend $name|$farbe"
           done <<'EOF'
           status:offen|0e8a16
           status:in-arbeit|1d76db
@@ -56,19 +69,25 @@ jobs:
           vergabe|bfdadc
           NOTBREMSE|000000
           EOF
+          if [ -z "$fertig" ] && [ -z "$prs" ] && [ -z "$fehlend" ]; then
+            echo "Nichts zu tun - Ende ohne Klon und ohne Container."; exit 0
+          fi
+
+          # NOTBREMSE vor jeder Schreiboperation (API-Fehler gilt als "Bremse aktiv")
+          if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - keine Aenderungen."; exit 0; fi
+
+          for eintrag in $fehlend; do
+            schreibe label create "${eintrag%%|*}" --color "${eintrag##*|}"
+          done
 
           setze_status() {  # $1=pr $2=issue(optional) $3=alt $4=neu $5=extra(optional)
-            if bremse_aktiv; then echo "NOTBREMSE - Abbruch vor Statuswechsel."; exit 0; fi
-            gh pr edit "$1" --remove-label "$3" --add-label "$4" ${5:+--add-label "$5"} >/dev/null
+            schreibe pr edit "$1" --remove-label "$3" --add-label "$4" ${5:+--add-label "$5"}
             if [ -n "$2" ]; then
-              gh issue edit "$2" --remove-label "$3" --add-label "$4" ${5:+--add-label "$5"} >/dev/null
+              schreibe issue edit "$2" --remove-label "$3" --add-label "$4" ${5:+--add-label "$5"}
             fi
           }
 
-          git clone --quiet "https://github.com/${GH_REPO}.git" repo
-
           # A) Fertigmeldungen invalidieren, wenn inzwischen ein neuer Commit kam
-          fertig=$(gh pr list --state open --label status:fertig --json number --jq '.[].number')
           for n in $fertig; do
             head=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
             # API-Fehler -> auslassen; fehlender Nachweis (leer) -> sicherheitshalber zurueck auf Pruefung
@@ -81,12 +100,11 @@ jobs:
               titel=$(gh pr view "$n" --json title --jq .title) || continue
               issue=$(printf '%s' "$titel" | grep -oE '^\[A-[0-9]+\]' | grep -oE '[0-9]+' || true)
               setze_status "$n" "$issue" status:fertig status:pruefung ""
-              gh pr comment "$n" --body "**Pruefstand:** Fertigmeldung ohne passenden Pruefnachweis fuer \`${head:0:7}\` (neuer Commit oder Nachweis fehlt) - zurueck auf status:pruefung." >/dev/null
+              schreibe pr comment "$n" --body "**Pruefstand:** Fertigmeldung ohne passenden Pruefnachweis fuer \`${head:0:7}\` (neuer Commit oder Nachweis fehlt) - zurueck auf status:pruefung."
             fi
           done
 
           # B) PRs in Pruefung auswerten
-          prs=$(gh pr list --state open --label status:pruefung --json number --jq '.[].number')
           for n in $prs; do
             echo "== PR #$n"
             sha=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
@@ -104,6 +122,10 @@ jobs:
             schutz=$(printf '%s\n' "$dateien" | grep -E '^(CLAUDE\.md|AGENTS\.md|PROTOKOLL\.md|\.github/)' || true)
 
             # 2) Tests im Container ohne Netz, ohne Token, Repo nur lesend
+            # Klon erst hier, und nur einmal je Lauf
+            if [ ! -d repo ] && ! git clone --quiet "https://github.com/${GH_REPO}.git" repo; then
+              echo "Klon fehlgeschlagen - PR #$n bleibt unveraendert."; continue
+            fi
             if ! (cd repo && git fetch --quiet origin "pull/$n/head" && git checkout --quiet --force "$sha"); then
               echo "Stand $sha nicht abrufbar - PR #$n bleibt unveraendert."; continue
             fi
@@ -161,6 +183,6 @@ jobs:
               echo "Neuer Commit waehrend der Pruefung - PR #$n wird im naechsten Lauf geprueft."; continue
             fi
             setze_status "$n" "$issue" status:pruefung "$neu" "$extra"
-            gh pr comment "$n" --body "<!-- mach-ai:pruefstand sha=$sha tests=$tests codex_befunde=$befunde runde=$runde -->
-          **Pruefstand** fuer \`${sha:0:7}\`: **$neu** - $grund" >/dev/null
+            schreibe pr comment "$n" --body "<!-- mach-ai:pruefstand sha=$sha tests=$tests codex_befunde=$befunde runde=$runde -->
+          **Pruefstand** fuer \`${sha:0:7}\`: **$neu** - $grund"
           done
