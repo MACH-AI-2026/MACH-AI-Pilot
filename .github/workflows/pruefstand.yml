@@ -71,14 +71,17 @@ jobs:
           fertig=$(gh pr list --state open --label status:fertig --json number --jq '.[].number')
           for n in $fertig; do
             head=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
-            geprueft=$(gh api "repos/${GH_REPO}/issues/$n/comments" --paginate \
-              --jq '.[] | select(.user.login=="github-actions[bot]") | .body' \
-              | grep -oE 'mach-ai:pruefstand sha=[0-9a-f]{40}' | tail -1 | cut -d= -f2) || continue
+            # API-Fehler -> auslassen; fehlender Nachweis (leer) -> sicherheitshalber zurueck auf Pruefung
+            if ! kommentare=$(gh api "repos/${GH_REPO}/issues/$n/comments" --paginate \
+                 --jq '.[] | select(.user.login=="github-actions[bot]") | .body'); then
+              continue
+            fi
+            geprueft=$(printf '%s\n' "$kommentare" | grep -oE 'mach-ai:pruefstand sha=[0-9a-f]{40}' | tail -1 | cut -d= -f2 || true)
             if [ "$geprueft" != "$head" ]; then
               titel=$(gh pr view "$n" --json title --jq .title) || continue
               issue=$(printf '%s' "$titel" | grep -oE '^\[A-[0-9]+\]' | grep -oE '[0-9]+' || true)
               setze_status "$n" "$issue" status:fertig status:pruefung ""
-              gh pr comment "$n" --body "**Pruefstand:** neuer Commit \`${head:0:7}\` nach der Fertigmeldung - zurueck auf status:pruefung." >/dev/null
+              gh pr comment "$n" --body "**Pruefstand:** Fertigmeldung ohne passenden Pruefnachweis fuer \`${head:0:7}\` (neuer Commit oder Nachweis fehlt) - zurueck auf status:pruefung." >/dev/null
             fi
           done
 
