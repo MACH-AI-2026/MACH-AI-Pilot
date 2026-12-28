@@ -1,0 +1,124 @@
+# Prüfstand (Weck-Action) – MACH-AI-Pilot
+# Läuft NUR zeitgesteuert bzw. per Hand und damit IMMER in der Fassung von main.
+# PR-Branches können diese Datei also nicht unbemerkt verändern.
+# Kein Secret, keine KI, keine fremden Actions. Token-Rechte: nur Issues/PR-Labels und Kommentare.
+# Fremde Kommentare werden nicht ausgewertet: nur Reviews des Bots chatgpt-codex-connector[bot].
+name: Pruefstand
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pruefstand
+  cancel-in-progress: false
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      CODEX_BOT: chatgpt-codex-connector[bot]
+    steps:
+      - name: Labels sicherstellen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          while IFS='|' read -r name farbe; do
+            gh label create "$name" --color "$farbe" --force >/dev/null
+          done <<'EOF'
+          status:offen|0e8a16
+          status:in-arbeit|1d76db
+          status:pruefung|fbca04
+          status:korrektur|d93f0b
+          status:limitpause|c5def5
+          status:blockiert|b60205
+          status:fertig|5319e7
+          freigegeben|0e8a16
+          chef-entscheidung|b60205
+          NOTBREMSE|000000
+          EOF
+
+      - name: Notbremse pruefen
+        id: bremse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          n=$(gh issue list --label NOTBREMSE --state open --json number --jq 'length')
+          echo "aktiv=$([ "$n" -gt 0 ] && echo ja || echo nein)" >> "$GITHUB_OUTPUT"
+          [ "$n" -gt 0 ] && echo "NOTBREMSE aktiv - keine Aenderungen." || true
+
+      - name: Offene PRs in Pruefung auswerten
+        if: steps.bremse.outputs.aktiv == 'nein'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git clone --quiet "https://github.com/${GH_REPO}.git" repo
+          prs=$(gh pr list --state open --label status:pruefung --json number --jq '.[].number')
+          for n in $prs; do
+            echo "== PR #$n"
+            sha=$(gh pr view "$n" --json headRefOid --jq .headRefOid)
+            body=$(gh pr view "$n" --json body --jq .body)
+            titel=$(gh pr view "$n" --json title --jq .title)
+            runde=$(printf '%s' "$body" | grep -oE 'mach-ai:runde=[0-9]+' | tail -1 | cut -d= -f2 || true)
+            runde=${runde:-0}
+            issue=$(printf '%s' "$titel" | grep -oE '^\[A-[0-9]+\]' | grep -oE '[0-9]+' || true)
+
+            # 1) Schutzdateien
+            schutz=$(gh api "repos/${GH_REPO}/pulls/$n/files" --paginate --jq '.[].filename' \
+              | grep -E '^(CLAUDE\.md|AGENTS\.md|PROTOKOLL\.md|\.github/)' || true)
+
+            # 2) Tests im Container ohne Netz, ohne Token, Repo nur lesend
+            (cd repo && git fetch --quiet origin "pull/$n/head" && git checkout --quiet --force "$sha")
+            if docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/repo:/w:ro" -w /w \
+                 python:3.12-slim python -B -m unittest discover -s tests -t . > "test_$n.log" 2>&1; then
+              tests=gruen
+            else
+              tests=rot
+            fi
+            tail -5 "test_$n.log" || true
+
+            # 3) Codex-Review genau fuer diesen Stand (nur Bot, nur Typ Bot)
+            rid=$(gh api "repos/${GH_REPO}/pulls/$n/reviews" --paginate \
+              --jq "[.[] | select(.user.login==\"${CODEX_BOT}\" and .user.type==\"Bot\" and .commit_id==\"$sha\")] | last | .id // empty")
+            if [ -z "$rid" ]; then
+              if [ "$tests" = gruen ] && [ -z "$schutz" ]; then
+                echo "Noch kein Codex-Review fuer $sha - warte."; continue
+              fi
+              befunde=0
+            else
+              befunde=$(gh api "repos/${GH_REPO}/pulls/$n/reviews/$rid/comments" --paginate \
+                --jq '[.[] | select(.body | test("P0|P1"))] | length')
+            fi
+
+            # 4) Entscheidung
+            if [ -n "$schutz" ]; then
+              neu=status:blockiert; extra=chef-entscheidung; grund="Schutzdatei geaendert: $(echo $schutz)"
+            elif [ "$tests" = rot ] || [ "$befunde" -gt 0 ]; then
+              if [ "$runde" -ge 2 ]; then
+                neu=status:blockiert; extra=chef-entscheidung; grund="Rundengrenze 2 erreicht (Tests: $tests, Codex P0/P1: $befunde)"
+              else
+                neu=status:korrektur; extra=""; grund="Tests: $tests, Codex P0/P1: $befunde"
+              fi
+            else
+              neu=status:fertig; extra=""; grund="Tests gruen, Codex ohne P0/P1 - wartet auf Christophs Merge"
+            fi
+
+            for ziel in "pr $n" ${issue:+"issue $issue"}; do
+              set -- $ziel
+              gh "$1" edit "$2" --remove-label status:pruefung --add-label "$neu" ${extra:+--add-label "$extra"} >/dev/null
+            done
+            gh pr comment "$n" --body "<!-- mach-ai:pruefstand sha=$sha tests=$tests codex_befunde=$befunde runde=$runde -->
+          **Pruefstand** fuer \`${sha:0:7}\`: **$neu** - $grund"
+          done
