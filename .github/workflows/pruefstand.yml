@@ -1,0 +1,188 @@
+# Prüfstand (Weck-Action) – MACH-AI-Pilot
+# Startet NUR per Zeitplan, alle 30 Minuten (Minute 7 und 37, nicht zur vollen Stunde).
+# Sparsam: Ohne PR in Pruefung/fertig und ohne fehlende Labels endet ein Lauf nach 3 Lesezugriffen,
+# ohne Klon und ohne Container. Geklont und getestet wird nur, wenn ein PR wirklich geprueft wird.
+# Zeitplan-Läufe nutzen immer die Fassung auf main (geschützt per Ruleset);
+# es gibt bewusst keinen manuellen Start (workflow_dispatch könnte eine Branch-Fassung starten).
+# NOTBREMSE wird unmittelbar vor JEDER einzelnen Schreiboperation geprueft (Funktion schreibe).
+# Kein Secret, keine KI, keine fremden Actions. Token-Rechte: nur Issues/PR-Labels und Kommentare.
+# Fremde Kommentare werden nicht ausgewertet: nur Reviews des Bots chatgpt-codex-connector[bot].
+# Grundsatz: Im Zweifel nichts freigeben (fail-closed) – bei API-Fehlern bleibt der Status unverändert.
+name: Pruefstand
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+
+permissions: {}
+
+concurrency:
+  group: pruefstand
+  cancel-in-progress: false
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      CODEX_BOT: chatgpt-codex-connector[bot]
+    steps:
+      - name: Pruefen und Status setzen
+        run: |
+          set -euo pipefail
+
+          bremse_aktiv() {
+            local n
+            n=$(gh issue list --label NOTBREMSE --state open --json number --jq 'length') || return 0
+            [ "$n" -gt 0 ]
+          }
+          # Jede einzelne Schreiboperation laeuft ueber schreibe(): unmittelbar davor wird die NOTBREMSE geprueft.
+          schreibe() {
+            if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - Abbruch vor: $1 $2"; exit 0; fi
+            gh "$@" >/dev/null
+          }
+
+          # 0) Nur lesen: Gibt es ueberhaupt etwas zu tun? (API-Fehler -> Abbruch ohne Aenderung)
+          fertig=$(gh pr list --state open --label status:fertig --json number --jq '.[].number')
+          prs=$(gh pr list --state open --label status:pruefung --json number --jq '.[].number')
+          vorhanden=$(gh label list --limit 200 --json name --jq '.[].name')
+          fehlend=""
+          while IFS='|' read -r name farbe; do
+            [ -z "$name" ] && continue
+            grep -qxF -- "$name" <<< "$vorhanden" || fehlend="$fehlend $name|$farbe"
+          done <<'EOF'
+          status:offen|0e8a16
+          status:in-arbeit|1d76db
+          status:pruefung|fbca04
+          status:korrektur|d93f0b
+          status:limitpause|c5def5
+          status:blockiert|b60205
+          status:fertig|5319e7
+          freigegeben|0e8a16
+          chef-entscheidung|b60205
+          vergabe|bfdadc
+          NOTBREMSE|000000
+          EOF
+          if [ -z "$fertig" ] && [ -z "$prs" ] && [ -z "$fehlend" ]; then
+            echo "Nichts zu tun - Ende ohne Klon und ohne Container."; exit 0
+          fi
+
+          # NOTBREMSE vor jeder Schreiboperation (API-Fehler gilt als "Bremse aktiv")
+          if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - keine Aenderungen."; exit 0; fi
+
+          for eintrag in $fehlend; do
+            schreibe label create "${eintrag%%|*}" --color "${eintrag##*|}"
+          done
+
+          setze_status() {  # $1=pr $2=issue(optional) $3=alt $4=neu $5=extra(optional)
+            schreibe pr edit "$1" --remove-label "$3" --add-label "$4" ${5:+--add-label "$5"}
+            if [ -n "$2" ]; then
+              schreibe issue edit "$2" --remove-label "$3" --add-label "$4" ${5:+--add-label "$5"}
+            fi
+          }
+
+          # A) Fertigmeldungen invalidieren, wenn inzwischen ein neuer Commit kam
+          for n in $fertig; do
+            head=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
+            # API-Fehler -> auslassen; fehlender Nachweis (leer) -> sicherheitshalber zurueck auf Pruefung
+            if ! kommentare=$(gh api "repos/${GH_REPO}/issues/$n/comments" --paginate \
+                 --jq '.[] | select(.user.login=="github-actions[bot]") | .body'); then
+              continue
+            fi
+            geprueft=$(printf '%s\n' "$kommentare" | grep -oE 'mach-ai:pruefstand sha=[0-9a-f]{40}' | tail -1 | cut -d= -f2 || true)
+            if [ "$geprueft" != "$head" ]; then
+              titel=$(gh pr view "$n" --json title --jq .title) || continue
+              issue=$(printf '%s' "$titel" | grep -oE '^\[A-[0-9]+\]' | grep -oE '[0-9]+' || true)
+              setze_status "$n" "$issue" status:fertig status:pruefung ""
+              schreibe pr comment "$n" --body "**Pruefstand:** Fertigmeldung ohne passenden Pruefnachweis fuer \`${head:0:7}\` (neuer Commit oder Nachweis fehlt) - zurueck auf status:pruefung."
+            fi
+          done
+
+          # B) PRs in Pruefung auswerten
+          for n in $prs; do
+            echo "== PR #$n"
+            sha=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
+            body=$(gh pr view "$n" --json body --jq .body) || continue
+            titel=$(gh pr view "$n" --json title --jq .title) || continue
+            runde=$(printf '%s' "$body" | grep -oE 'mach-ai:runde=[0-9]+' | tail -1 | cut -d= -f2 || true)
+            runde=${runde:-0}
+            issue=$(printf '%s' "$titel" | grep -oE '^\[A-[0-9]+\]' | grep -oE '[0-9]+' || true)
+
+            # 1) Schutzdateien (neuer UND bisheriger Pfad bei Umbenennungen); API-Fehler -> PR auslassen
+            if ! dateien=$(gh api "repos/${GH_REPO}/pulls/$n/files" --paginate \
+                 --jq '.[] | .filename, (.previous_filename // empty)'); then
+              echo "Dateiliste nicht abrufbar - PR #$n bleibt unveraendert."; continue
+            fi
+            schutz=$(printf '%s\n' "$dateien" | grep -E '^(CLAUDE\.md|AGENTS\.md|PROTOKOLL\.md|\.github/)' || true)
+
+            # 2) Tests im Container ohne Netz, ohne Token, Repo nur lesend
+            # Klon erst hier, und nur einmal je Lauf
+            if [ ! -d repo ] && ! git clone --quiet "https://github.com/${GH_REPO}.git" repo; then
+              echo "Klon fehlgeschlagen - PR #$n bleibt unveraendert."; continue
+            fi
+            if ! (cd repo && git fetch --quiet origin "pull/$n/head" && git checkout --quiet --force "$sha"); then
+              echo "Stand $sha nicht abrufbar - PR #$n bleibt unveraendert."; continue
+            fi
+            if docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/repo:/w:ro" -w /w \
+                 python:3.12-slim python -B -m unittest discover -s tests -t . > "test_$n.log" 2>&1; then
+              tests=gruen
+            else
+              tests=rot
+            fi
+            tail -5 "test_$n.log" || true
+
+            # 3) Codex-Review genau fuer diesen Stand (nur Bot, nur Typ Bot); Seiten korrekt zusammenfassen
+            if ! rids=$(gh api "repos/${GH_REPO}/pulls/$n/reviews" --paginate \
+                 --jq ".[] | select(.user.login==\"${CODEX_BOT}\" and .user.type==\"Bot\" and .commit_id==\"$sha\") | .id"); then
+              echo "Reviews nicht abrufbar - PR #$n bleibt unveraendert."; continue
+            fi
+            rid=$(printf '%s\n' "$rids" | grep -E '^[0-9]+$' | tail -1 || true)
+            if [ -z "$rid" ]; then
+              # Ohne Befund antwortet Codex nicht mit einem Review, sondern mit einem Kommentar
+              # "Codex Review: Didn't find any major issues ... Reviewed commit: `<10 Zeichen SHA>`".
+              if ! sauber=$(gh api "repos/${GH_REPO}/issues/$n/comments" --paginate \
+                   --jq ".[] | select(.user.login==\"${CODEX_BOT}\" and .user.type==\"Bot\" and (.body | test(\"find any major issues\")) and (.body | contains(\"${sha:0:10}\"))) | .id"); then
+                echo "Codex-Kommentare nicht abrufbar - PR #$n bleibt unveraendert."; continue
+              fi
+              if ! grep -qE '^[0-9]+$' <<< "$sauber"; then
+                if [ "$tests" = gruen ] && [ -z "$schutz" ]; then
+                  echo "Noch kein Codex-Ergebnis fuer $sha - warte."; continue
+                fi
+              fi
+              befunde=0
+            else
+              if ! treffer=$(gh api "repos/${GH_REPO}/pulls/$n/reviews/$rid/comments" --paginate \
+                   --jq '.[] | select(.body | test("P0|P1")) | .id'); then
+                echo "Review-Kommentare nicht abrufbar - PR #$n bleibt unveraendert."; continue
+              fi
+              befunde=$(printf '%s\n' "$treffer" | grep -cE '^[0-9]+$' || true)
+            fi
+
+            # 4) Entscheidung
+            if [ -n "$schutz" ]; then
+              neu=status:blockiert; extra=chef-entscheidung; grund="Schutzdatei geaendert: $(printf '%s ' $schutz)"
+            elif [ "$tests" = rot ] || [ "$befunde" -gt 0 ]; then
+              if [ "$runde" -ge 2 ]; then
+                neu=status:blockiert; extra=chef-entscheidung; grund="Rundengrenze 2 erreicht (Tests: $tests, Codex P0/P1: $befunde)"
+              else
+                neu=status:korrektur; extra=""; grund="Tests: $tests, Codex P0/P1: $befunde"
+              fi
+            else
+              neu=status:fertig; extra=""; grund="Tests gruen, Codex ohne P0/P1 - wartet auf Christophs Merge"
+            fi
+
+            # 5) Nur setzen, wenn der geprüfte Stand noch aktuell ist
+            jetzt=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
+            if [ "$jetzt" != "$sha" ]; then
+              echo "Neuer Commit waehrend der Pruefung - PR #$n wird im naechsten Lauf geprueft."; continue
+            fi
+            setze_status "$n" "$issue" status:pruefung "$neu" "$extra"
+            schreibe pr comment "$n" --body "<!-- mach-ai:pruefstand sha=$sha tests=$tests codex_befunde=$befunde runde=$runde -->
+          **Pruefstand** fuer \`${sha:0:7}\`: **$neu** - $grund"
+          done
