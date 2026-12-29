@@ -12,6 +12,7 @@ class FlachstahlTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             flachstahl_kg(0, 10, 1000)
 
+
 class RundstahlTest(unittest.TestCase):
     def test_bekannter_wert(self):
         # pi/4 * 20² mm² x 1000 mm x 7,85e-6 kg/mm³ = 2,466 kg
