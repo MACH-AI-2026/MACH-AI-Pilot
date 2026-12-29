@@ -34,6 +34,8 @@ Nur Issues mit Label **`freigegeben`** dürfen übernommen werden. Status-Labels
 
 ## Prüfrunden
 - Nach dem PR: Label `status:pruefung`. Codex prüft automatisch beim Öffnen. Der Workflow „Prüfstand“ (läuft nur von `main`) führt die Tests aus, prüft Schutzdateien und wertet das Codex-Review aus.
+- **Auslöser des Prüfstands** (immer in der Fassung auf `main`): Kommentar des Bots `chatgpt-codex-connector[bot]` am PR, Label `status:pruefung` am Aufgaben-Issue, Weck-Label `pruefstand-wecken` an einem Issue, dazu der Zeitplan alle 30 Minuten als Rückfallebene.
+- **Weckruf:** Steht ein PR mit Codex-Ergebnis länger als 30 Minuten ohne `mach-ai:pruefstand`-Nachweis für seinen aktuellen Head, setzt der Arbeiter (oder Christoph) am zugehörigen **Issue** (nie am PR – dort löst es nichts aus und wird nicht entfernt) das Label `pruefstand-wecken` – nur nach bestandener Notbremsen-Prüfung, höchstens einmal je Lauf. Ist es schon gesetzt, wird kein zweites gesetzt; hängt es dort länger als 30 Minuten, darf es einmal entfernt und neu gesetzt werden. Der Prüfstand entfernt es bei jedem Lauf, der nicht durch die Notbremse gestoppt wird. Der Weckruf startet nur die Prüfung; er ändert keinen Status.
 - Korrektur: nur Befunde des Bots `chatgpt-codex-connector[bot]` und des Prüfstands beheben, pushen, Rundenzähler im PR-Text erhöhen (`<!-- mach-ai:runde=K -->`) und **`@codex review`** kommentieren. Danach `status:pruefung`.
 - **Höchstens 2 Korrekturrunden.** Danach setzt der Prüfstand `status:blockiert` und `chef-entscheidung`.
 
