@@ -1,27 +1,43 @@
-# Prüfstand (Weck-Action) – MACH-AI-Pilot
-# Startet NUR per Zeitplan, alle 30 Minuten (Minute 7 und 37, nicht zur vollen Stunde).
-# Sparsam: Ohne PR in Pruefung/fertig und ohne fehlende Labels endet ein Lauf nach 3 Lesezugriffen,
-# ohne Klon und ohne Container. Geklont und getestet wird nur, wenn ein PR wirklich geprueft wird.
-# Zeitplan-Läufe nutzen immer die Fassung auf main (geschützt per Ruleset);
-# es gibt bewusst keinen manuellen Start (workflow_dispatch könnte eine Branch-Fassung starten).
+# Prüfstand (Weck-Action) – MACH-AI-Pilot, Fassung 3
+# Auslöser (alle laufen IMMER in der Fassung auf main, geschützt per Ruleset):
+#  1. issue_comment: nur Kommentare des Bots chatgpt-codex-connector[bot] an PRs (Codex-Ergebnis da).
+#  2. issues/labeled: nur Label status:pruefung oder pruefstand-wecken an einem Issue
+#     (Weckruf durch den Arbeiter oder von Hand durch Christoph).
+#  3. schedule: Rückfallebene, alle 30 Minuten (GitHub führt Zeitpläne nur "nach Möglichkeit" aus).
+# Bewusst NICHT: pull_request/pull_request_review (liefen in der Fassung aus dem PR-Branch),
+# pull_request_target (in öffentlichen Repos standardmäßig gesperrt), workflow_dispatch (Branch-Fassung wählbar).
+# Ereignisfelder dienen nur der Filterung im if: und werden nie in die Shell eingesetzt; jeder Lauf liest alles neu über die API.
 # NOTBREMSE wird unmittelbar vor JEDER einzelnen Schreiboperation geprueft (Funktion schreibe).
 # Kein Secret, keine KI, keine fremden Actions. Token-Rechte: nur Issues/PR-Labels und Kommentare.
-# Fremde Kommentare werden nicht ausgewertet: nur Reviews des Bots chatgpt-codex-connector[bot].
 # Grundsatz: Im Zweifel nichts freigeben (fail-closed) – bei API-Fehlern bleibt der Status unverändert.
 name: Pruefstand
 
 on:
+  issue_comment:
+    types: [created, edited]
+  issues:
+    types: [labeled]
   schedule:
     - cron: "7,37 * * * *"
 
 permissions: {}
 
-concurrency:
-  group: pruefstand
-  cancel-in-progress: false
+# concurrency bewusst auf Job-Ebene: Laeufe, deren Job per if: uebersprungen wird (jeder fremde Kommentar,
+# jedes fremde Label), treten der Gruppe so nicht bei und koennen keinen wartenden echten Lauf verdraengen.
 
 jobs:
   pruefen:
+    # Nur relevante Ereignisse starten einen Runner; alle anderen werden ohne Kosten übersprungen.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
+       github.event.comment.user.type == 'Bot') ||
+      (github.event_name == 'issues' &&
+       (github.event.label.name == 'status:pruefung' || github.event.label.name == 'pruefstand-wecken'))
+    concurrency:
+      group: pruefstand
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -39,7 +55,10 @@ jobs:
 
           bremse_aktiv() {
             local n
-            n=$(gh issue list --label NOTBREMSE --state open --json number --jq 'length') || return 0
+            # REST statt Suchindex (gh issue list --label nutzt die Suche, die verzoegert sein kann);
+            # zaehlt auch PRs mit NOTBREMSE (strenger). Unerwartete Antwort -> gilt als aktiv (fail-closed).
+            n=$(gh api "repos/${GH_REPO}/issues?state=open&labels=NOTBREMSE&per_page=1" --jq 'length') || return 0
+            [[ "$n" =~ ^[0-9]+$ ]] || return 0
             [ "$n" -gt 0 ]
           }
           # Jede einzelne Schreiboperation laeuft ueber schreibe(): unmittelbar davor wird die NOTBREMSE geprueft.
@@ -49,8 +68,9 @@ jobs:
           }
 
           # 0) Nur lesen: Gibt es ueberhaupt etwas zu tun? (API-Fehler -> Abbruch ohne Aenderung)
-          fertig=$(gh pr list --state open --label status:fertig --json number --jq '.[].number')
-          prs=$(gh pr list --state open --label status:pruefung --json number --jq '.[].number')
+          # Label-Listen ueber REST (Datenbank) statt gh pr/issue list --label (Suchindex, verzoegert)
+          fertig=$(gh api "repos/${GH_REPO}/issues?state=open&labels=status:fertig&per_page=100" --paginate --jq '.[] | select(.pull_request) | .number')
+          prs=$(gh api "repos/${GH_REPO}/issues?state=open&labels=status:pruefung&per_page=100" --paginate --jq '.[] | select(.pull_request) | .number')
           vorhanden=$(gh label list --limit 200 --json name --jq '.[].name')
           fehlend=""
           while IFS='|' read -r name farbe; do
@@ -68,8 +88,12 @@ jobs:
           chef-entscheidung|b60205
           vergabe|bfdadc
           NOTBREMSE|000000
+          pruefstand-wecken|ededed
           EOF
-          if [ -z "$fertig" ] && [ -z "$prs" ] && [ -z "$fehlend" ]; then
+          # Weckrufe quittieren: Das Label pruefstand-wecken wird bei jedem Lauf von allen Issues entfernt,
+          # damit ein späterer Weckruf wieder ein neues Ereignis auslöst (auch wenn ein Lauf verdrängt wurde).
+          wecken=$(gh api "repos/${GH_REPO}/issues?state=all&labels=pruefstand-wecken&per_page=100" --paginate --jq '.[] | select(.pull_request | not) | .number')
+          if [ -z "$fertig" ] && [ -z "$prs" ] && [ -z "$fehlend" ] && [ -z "$wecken" ]; then
             echo "Nichts zu tun - Ende ohne Klon und ohne Container."; exit 0
           fi
 
@@ -78,6 +102,10 @@ jobs:
 
           for eintrag in $fehlend; do
             schreibe label create "${eintrag%%|*}" --color "${eintrag##*|}"
+          done
+
+          for w in $wecken; do
+            schreibe issue edit "$w" --remove-label pruefstand-wecken
           done
 
           setze_status() {  # $1=pr $2=issue(optional) $3=alt $4=neu $5=extra(optional)
@@ -95,7 +123,7 @@ jobs:
                  --jq '.[] | select(.user.login=="github-actions[bot]") | .body'); then
               continue
             fi
-            geprueft=$(printf '%s\n' "$kommentare" | grep -oE 'mach-ai:pruefstand sha=[0-9a-f]{40}' | tail -1 | cut -d= -f2 || true)
+            geprueft=$(printf '%s\n' "$kommentare" | grep -oE '^<!-- mach-ai:pruefstand sha=[0-9a-f]{40} ' | tail -1 | grep -oE '[0-9a-f]{40}' || true)
             if [ "$geprueft" != "$head" ]; then
               titel=$(gh pr view "$n" --json title --jq .title) || continue
               issue=$(printf '%s' "$titel" | grep -oE '^\[A-[0-9]+\]' | grep -oE '[0-9]+' || true)
@@ -120,6 +148,8 @@ jobs:
               echo "Dateiliste nicht abrufbar - PR #$n bleibt unveraendert."; continue
             fi
             schutz=$(printf '%s\n' "$dateien" | grep -E '^(CLAUDE\.md|AGENTS\.md|PROTOKOLL\.md|\.github/)' || true)
+            # Fuer den Kommentar nur harmlose Zeichen (kein @, :, =, Leerzeichen, Markdown), hoechstens 20 Pfade
+            schutz_anzeige=$(printf '%s\n' "$schutz" | tr -cd 'A-Za-z0-9._/\n-' | head -20 | paste -sd' ' || true)
 
             # 2) Tests im Container ohne Netz, ohne Token, Repo nur lesend
             # Klon erst hier, und nur einmal je Lauf
@@ -129,13 +159,17 @@ jobs:
             if ! (cd repo && git fetch --quiet origin "pull/$n/head" && git checkout --quiet --force "$sha"); then
               echo "Stand $sha nicht abrufbar - PR #$n bleibt unveraendert."; continue
             fi
-            if docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/repo:/w:ro" -w /w \
-                 python:3.12-slim python -B -m unittest discover -s tests -t . > "test_$n.log" 2>&1; then
-              tests=gruen
-            else
-              tests=rot
-            fi
-            tail -5 "test_$n.log" || true
+            trc=0
+            docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/repo:/w:ro" -w /w \
+                 python:3.12-slim python -B -m unittest discover -s tests -t . > "test_$n.log" 2>&1 || trc=$?
+            # Testausgabe nicht als Workflow-Befehle (::...::) interpretieren lassen
+            tok=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+            echo "::stop-commands::$tok"; tail -5 "test_$n.log" || true; echo "::$tok::"
+            case "$trc" in
+              0) tests=gruen ;;
+              125|126|127) echo "Container nicht startbar (rc=$trc) - PR #$n bleibt unveraendert."; continue ;;
+              *) tests=rot ;;
+            esac
 
             # 3) Codex-Review genau fuer diesen Stand (nur Bot, nur Typ Bot); Seiten korrekt zusammenfassen
             if ! rids=$(gh api "repos/${GH_REPO}/pulls/$n/reviews" --paginate \
@@ -166,7 +200,7 @@ jobs:
 
             # 4) Entscheidung
             if [ -n "$schutz" ]; then
-              neu=status:blockiert; extra=chef-entscheidung; grund="Schutzdatei geaendert: $(printf '%s ' $schutz)"
+              neu=status:blockiert; extra=chef-entscheidung; grund="Schutzdatei geaendert: $schutz_anzeige"
             elif [ "$tests" = rot ] || [ "$befunde" -gt 0 ]; then
               if [ "$runde" -ge 2 ]; then
                 neu=status:blockiert; extra=chef-entscheidung; grund="Rundengrenze 2 erreicht (Tests: $tests, Codex P0/P1: $befunde)"
@@ -181,6 +215,11 @@ jobs:
             jetzt=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
             if [ "$jetzt" != "$sha" ]; then
               echo "Neuer Commit waehrend der Pruefung - PR #$n wird im naechsten Lauf geprueft."; continue
+            fi
+            # Doppelauswertung vermeiden: nur setzen, wenn der PR noch status:pruefung traegt
+            lbl=$(gh api "repos/${GH_REPO}/issues/$n/labels" --jq '.[].name') || continue
+            if ! grep -qxF status:pruefung <<< "$lbl"; then
+              echo "PR #$n traegt nicht mehr status:pruefung - unveraendert."; continue
             fi
             setze_status "$n" "$issue" status:pruefung "$neu" "$extra"
             schreibe pr comment "$n" --body "<!-- mach-ai:pruefstand sha=$sha tests=$tests codex_befunde=$befunde runde=$runde -->
