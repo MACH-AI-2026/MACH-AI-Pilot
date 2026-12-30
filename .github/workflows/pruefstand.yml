@@ -1,81 +1,152 @@
-# Prüfstand (Weck-Action) – MACH-AI-Pilot, Fassung 3
+# Prüfstand (Weck-Action) – MACH-AI-Pilot, Fassung 4 (ENTWURF, nach unabhängiger Prüfung)
 # Auslöser (alle laufen IMMER in der Fassung auf main, geschützt per Ruleset):
-#  1. issue_comment: nur Kommentare des Bots chatgpt-codex-connector[bot] an PRs (Codex-Ergebnis da).
-#  2. issues/labeled: nur Label status:pruefung oder pruefstand-wecken an einem Issue
-#     (Weckruf durch den Arbeiter oder von Hand durch Christoph).
-#  3. schedule: Rückfallebene, alle 30 Minuten (GitHub führt Zeitpläne nur "nach Möglichkeit" aus).
-# Bewusst NICHT: pull_request/pull_request_review (liefen in der Fassung aus dem PR-Branch),
-# pull_request_target (in öffentlichen Repos standardmäßig gesperrt), workflow_dispatch (Branch-Fassung wählbar).
-# Ereignisfelder dienen nur der Filterung im if: und werden nie in die Shell eingesetzt; jeder Lauf liest alles neu über die API.
-# NOTBREMSE wird unmittelbar vor JEDER einzelnen Schreiboperation geprueft (Funktion schreibe).
-# Kein Secret, keine KI, keine fremden Actions. Token-Rechte: nur Issues/PR-Labels und Kommentare.
-# Grundsatz: Im Zweifel nichts freigeben (fail-closed) – bei API-Fehlern bleibt der Status unverändert.
+#  1. issue_comment: nur Kommentare des Bots chatgpt-codex-connector[bot] an PRs.
+#  2. issues/labeled: nur status:pruefung oder pruefstand-wecken an einem Issue.
+#  3. issues/closed: nur wenn das geschlossene Issue NOTBREMSE trägt (Bremse gelöst -> sofort abgleichen).
+#  4. schedule: Rückfallebene alle 30 Minuten.
+# Bewusst NICHT: pull_request*, pull_request_target, workflow_dispatch, push.
+# PFLICHT vor Aktivierung: Actions-Policy "workflow execution protection" mit Ereignis-Allowlist
+# issues, issue_comment, schedule – dann laufen Workflows aus Branches gar nicht (Schutz gegen gefälschte Nachweise).
+# Bewusst ohne Secret/Schlüssel (Projektregel: keine Zugangsdaten in GitHub).
+# Grundsätze:
+#  - Ereignisfelder nur im if:, nie in der Shell. Jeder Lauf liest alles neu (zustandslos, idempotent).
+#  - NOTBREMSE unmittelbar vor JEDER Schreiboperation (Funktion schreibe). Fail-closed.
+#  - Entscheidungen beruhen nur auf Daten, die der Entwickler (MACH-AI-2026) nicht fälschen kann:
+#    unbearbeitete Bot-Kommentare, Label-Ereignisse von github-actions[bot], Lauf-Metadaten.
+#  - Erst Nachweis schreiben, dann Labels setzen; jeder Lauf gleicht Labels an gültige Nachweise an.
 name: Pruefstand
 
 on:
   issue_comment:
     types: [created, edited]
   issues:
-    types: [labeled]
+    types: [labeled, closed]
   schedule:
     - cron: "7,37 * * * *"
 
 permissions: {}
 
-# concurrency bewusst auf Job-Ebene: Laeufe, deren Job per if: uebersprungen wird (jeder fremde Kommentar,
-# jedes fremde Label), treten der Gruppe so nicht bei und koennen keinen wartenden echten Lauf verdraengen.
-
 jobs:
   pruefen:
-    # Nur relevante Ereignisse starten einen Runner; alle anderen werden ohne Kosten übersprungen.
     if: >-
       github.event_name == 'schedule' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
        github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
        github.event.comment.user.type == 'Bot') ||
-      (github.event_name == 'issues' &&
-       (github.event.label.name == 'status:pruefung' || github.event.label.name == 'pruefstand-wecken'))
+      (github.event_name == 'issues' && github.event.action == 'labeled' &&
+       (github.event.label.name == 'status:pruefung' || github.event.label.name == 'pruefstand-wecken')) ||
+      (github.event_name == 'issues' && github.event.action == 'closed' &&
+       contains(github.event.issue.labels.*.name, 'NOTBREMSE'))
+    # concurrency auf Job-Ebene: übersprungene Läufe treten der Gruppe nicht bei.
     concurrency:
       group: pruefstand
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
+      actions: read
       contents: read
       issues: write
-      pull-requests: write
+      pull-requests: read   # Labels und Kommentare laufen über die Issues-API
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
       CODEX_BOT: chatgpt-codex-connector[bot]
+      ENTWICKLER: MACH-AI-2026
+      CHEF: MACH-AI-Chef
+      PFAD: .github/workflows/pruefstand.yml
     steps:
       - name: Pruefen und Status setzen
         run: |
           set -euo pipefail
+          R="$GH_REPO"
+          ERLAUBT_EREIGNIS='^(schedule|issues|issue_comment)$'
 
-          bremse_aktiv() {
+          bremse_aktiv() {   # 0 = aktiv oder nicht prüfbar (fail-closed)
             local n
-            # REST statt Suchindex (gh issue list --label nutzt die Suche, die verzoegert sein kann);
-            # zaehlt auch PRs mit NOTBREMSE (strenger). Unerwartete Antwort -> gilt als aktiv (fail-closed).
-            n=$(gh api "repos/${GH_REPO}/issues?state=open&labels=NOTBREMSE&per_page=1" --jq 'length') || return 0
+            n=$(gh api "repos/$R/issues?state=open&labels=NOTBREMSE&per_page=1" --jq 'length') || return 0
             [[ "$n" =~ ^[0-9]+$ ]] || return 0
             [ "$n" -gt 0 ]
           }
-          # Jede einzelne Schreiboperation laeuft ueber schreibe(): unmittelbar davor wird die NOTBREMSE geprueft.
-          schreibe() {
-            if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - Abbruch vor: $1 $2"; exit 0; fi
-            gh "$@" >/dev/null
+          schreibe() {       # jede Schreiboperation; unmittelbar davor Notbremse
+            if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - Abbruch vor Schreibzugriff."; exit 0; fi
+            gh api "$@" >/dev/null
+          }
+          urlkod() { jq -rn --arg s "$1" '$s|@uri'; }
+          hat_label() { grep -qxF -- "$2" <<< "$1"; }   # $1=Labelliste $2=Label
+
+          # Re-runs fuehren den Workflow-Code des urspruenglichen Commits aus -> nur Erstlauf mit aktueller Fassung
+          [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ] || { echo "Re-run (Versuch $GITHUB_RUN_ATTEMPT) - keine Aenderungen."; exit 0; }
+          blob() { gh api "repos/$R/contents/$PFAD?ref=$1" --jq .sha; }
+          BLOB_MAIN=$(blob main) || { echo "Fassung auf main nicht lesbar."; exit 1; }
+          [ "$(blob "${GITHUB_SHA:-x}")" = "$BLOB_MAIN" ] || { echo "Veraltete Workflow-Fassung - keine Aenderungen."; exit 0; }
+
+          STATUS_ALLE="status:offen status:in-arbeit status:pruefung status:korrektur status:limitpause status:blockiert status:fertig"
+          # Setzt den Status an PR und (falls zugeordnet) Issue: entfernt alle anderen Status-Labels,
+          # setzt das neue und ggf. chef-entscheidung (idempotent, auch zur Wiederherstellung).
+          setze_status() {   # $1=pr $2=issue(leer erlaubt) $3=neu $4=extra(optional)
+            local ziel aktuell l
+            for ziel in "$1" "$2"; do
+              [ -z "$ziel" ] && continue
+              aktuell=$(gh api "repos/$R/issues/$ziel/labels?per_page=100" --jq '.[].name') || return 1
+              for l in $STATUS_ALLE; do
+                if [ "$l" != "$3" ] && hat_label "$aktuell" "$l"; then
+                  schreibe -X DELETE "repos/$R/issues/$ziel/labels/$(urlkod "$l")"
+                fi
+              done
+              hat_label "$aktuell" "$3" || schreibe -X POST "repos/$R/issues/$ziel/labels" -f "labels[]=$3"
+              if [ -n "${4:-}" ] && ! hat_label "$aktuell" "$4"; then
+                schreibe -X POST "repos/$R/issues/$ziel/labels" -f "labels[]=$4"
+              fi
+            done
           }
 
-          # 0) Nur lesen: Gibt es ueberhaupt etwas zu tun? (API-Fehler -> Abbruch ohne Aenderung)
-          # Label-Listen ueber REST (Datenbank) statt gh pr/issue list --label (Suchindex, verzoegert)
-          fertig=$(gh api "repos/${GH_REPO}/issues?state=open&labels=status:fertig&per_page=100" --paginate --jq '.[] | select(.pull_request) | .number')
-          prs=$(gh api "repos/${GH_REPO}/issues?state=open&labels=status:pruefung&per_page=100" --paginate --jq '.[] | select(.pull_request) | .number')
-          vorhanden=$(gh label list --limit 200 --json name --jq '.[].name')
+          # ---------- 0) Sicherheitswache: fremde oder Branch-Workflow-Läufe? ----------
+          # Jeder Lauf ausserhalb {pruefstand.yml auf main, erlaubtes Ereignis} ist ein Alarm (Punkt 1/2).
+          seit=$(date -u -d '-24 hours' +%Y-%m-%dT%H:%M:%SZ)
+          # SICHERHEITSALARM darf nur CHEF schliessen (sonst gilt die Bremse weiter); seine Schliessung quittiert aeltere Laeufe
+          zu=$(gh api "repos/$R/issues?state=closed&labels=NOTBREMSE&per_page=100" --paginate \
+                --jq '.[] | select(.title|startswith("SICHERHEITSALARM")) | .number') || { echo "Alarmliste nicht lesbar."; exit 1; }
+          for a in $zu; do
+            z=$(gh api "repos/$R/issues/$a/events?per_page=100" --paginate --jq '.[] | select(.event=="closed") | [.actor.login, .created_at] | @tsv' | tail -1) || z=""
+            [ "${z%%$'\t'*}" = "$CHEF" ] || { echo "SICHERHEITSALARM #$a nicht von $CHEF geschlossen - Notbremse gilt."; exit 0; }
+            if [[ "${z#*$'\t'}" > "$seit" ]]; then seit="${z#*$'\t'}"; fi
+          done
+          if ! anzahl=$(gh api "repos/$R/actions/runs?created=%3E%3D$seit&per_page=1" --jq .total_count) \
+             || ! laeufe=$(gh api "repos/$R/actions/runs?created=%3E%3D$seit&per_page=100" --paginate \
+               --jq '.workflow_runs[] | [.id, (.path // "-"), (.head_branch // "-"), (.event // "-"), (.run_attempt // 1)] | map(tostring) | join("\u001f")'); then
+            echo "Laufliste nicht abrufbar - Abbruch ohne Aenderung."; exit 1
+          fi
+          fremd=""
+          [ "$anzahl" -lt 1000 ] 2>/dev/null || fremd=" ueber-1000-Laeufe"
+          while IFS=$'\x1f' read -r rid rpfad rzweig rereignis rversuch; do
+            [ -z "$rid" ] && continue
+            [ "$rversuch" = 1 ] || fremd="$fremd $rid(re-run)"
+            if [[ ! "$rpfad" =~ ^\.github/workflows/pruefstand\.yml(@(refs/heads/)?main)?$ ]] \
+               || [ "$rzweig" != main ] || [[ ! "$rereignis" =~ $ERLAUBT_EREIGNIS ]]; then
+              fremd="$fremd $rid"
+            fi
+          done <<< "$laeufe"
+          if [ -n "$fremd" ]; then
+            alarm=$(gh api "repos/$R/issues?state=open&labels=NOTBREMSE&per_page=100" \
+                     --jq '[.[] | select(.title|startswith("SICHERHEITSALARM"))] | length') || alarm=1
+            if [ "$alarm" = 0 ]; then
+              # Bewusste Ausnahme von der Bremsregel: der Alarm setzt selbst nur eine Bremse und darf nicht verloren gehen
+              gh api -X POST "repos/$R/issues" -f title="SICHERHEITSALARM: fremder Workflow-Lauf" \
+                -f body="Der Pruefstand hat Workflow-Laeufe ausserhalb von pruefstand.yml auf main oder mit unerlaubtem Ereignis gefunden (Lauf-IDs:$fremd). NOTBREMSE gesetzt. Nur Christoph entscheidet." \
+                -f "labels[]=NOTBREMSE" >/dev/null
+            fi
+            echo "Fremde Laeufe:$fremd - Notbremse."; exit 0
+          fi
+
+          # ---------- 1) Lesen: offene PRs, Labels, Weckrufe ----------
+          prs_tsv=$(gh api "repos/$R/pulls?state=open&per_page=100" --paginate \
+            --jq '.[] | [.number, .head.sha, .head.ref, (.head.repo.full_name // "-"), .user.login, .title, ([.labels[].name]|join(",")), .base.ref] | map(tostring|gsub("[\u001f\n]";" ")) | join("\u001f")')
+          vorhanden=$(gh api "repos/$R/labels?per_page=100" --paginate --jq '.[].name')
           fehlend=""
           while IFS='|' read -r name farbe; do
             [ -z "$name" ] && continue
-            grep -qxF -- "$name" <<< "$vorhanden" || fehlend="$fehlend $name|$farbe"
+            hat_label "$vorhanden" "$name" || fehlend="$fehlend $name|$farbe"
           done <<'EOF'
           status:offen|0e8a16
           status:in-arbeit|1d76db
@@ -90,138 +161,232 @@ jobs:
           NOTBREMSE|000000
           pruefstand-wecken|ededed
           EOF
-          # Weckrufe quittieren: Das Label pruefstand-wecken wird bei jedem Lauf von allen Issues entfernt,
-          # damit ein späterer Weckruf wieder ein neues Ereignis auslöst (auch wenn ein Lauf verdrängt wurde).
-          wecken=$(gh api "repos/${GH_REPO}/issues?state=all&labels=pruefstand-wecken&per_page=100" --paginate --jq '.[] | select(.pull_request | not) | .number')
-          if [ -z "$fertig" ] && [ -z "$prs" ] && [ -z "$fehlend" ] && [ -z "$wecken" ]; then
-            echo "Nichts zu tun - Ende ohne Klon und ohne Container."; exit 0
+          wecken=$(gh api "repos/$R/issues?state=all&labels=pruefstand-wecken&per_page=100" --paginate \
+                    --jq '.[] | select(.pull_request | not) | .number')
+          relevant=$(awk -F'\x1f' '$7 ~ /status:(pruefung|fertig|korrektur|blockiert)/ {print $1}' <<< "$prs_tsv")
+          fertig_i=$(gh api "repos/$R/issues?state=open&labels=status:fertig&per_page=100" --paginate --jq '.[] | select(.pull_request|not) | .number')
+          if [ -z "$relevant" ] && [ -z "$fehlend" ] && [ -z "$wecken" ] && [ -z "$fertig_i" ]; then
+            echo "Nichts zu tun."; exit 0
           fi
-
-          # NOTBREMSE vor jeder Schreiboperation (API-Fehler gilt als "Bremse aktiv")
           if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - keine Aenderungen."; exit 0; fi
+          for e in $fehlend; do schreibe -X POST "repos/$R/labels" -f name="${e%%|*}" -f color="${e##*|}"; done
+          for w in $wecken; do schreibe -X DELETE "repos/$R/issues/$w/labels/pruefstand-wecken"; done
 
-          for eintrag in $fehlend; do
-            schreibe label create "${eintrag%%|*}" --color "${eintrag##*|}"
-          done
-
-          for w in $wecken; do
-            schreibe issue edit "$w" --remove-label pruefstand-wecken
-          done
-
-          setze_status() {  # $1=pr $2=issue(optional) $3=alt $4=neu $5=extra(optional)
-            schreibe pr edit "$1" --remove-label "$3" --add-label "$4" ${5:+--add-label "$5"}
-            if [ -n "$2" ]; then
-              schreibe issue edit "$2" --remove-label "$3" --add-label "$4" ${5:+--add-label "$5"}
-            fi
+          # ---------- Hilfsfunktionen ----------
+          # Gültiger Prüfnachweis für PR $1 und Head $2: gibt "neu" aus, sonst nichts.
+          # Gültig nur, wenn: Autor github-actions[bot], unbearbeitet, erste Zeile = Marker v=4,
+          # Lauf existiert, Lauf = pruefstand.yml auf main mit erlaubtem Ereignis, Kommentar im Laufzeitfenster,
+          # genau ein Nachweis je Lauf und PR.
+          nachweis() {
+            local pr="$1" sha="$2" zeilen z cid cre upd rid zneu meta mpfad mzweig mereig mstart mende anz
+            # shellcheck disable=SC2016  # $k ist eine jq-Variable
+            zeilen=$(gh api "repos/$R/issues/$pr/comments?per_page=100" --paginate --jq '.[]
+              | select(.user.login=="github-actions[bot]" and .user.type=="Bot")
+              | (.body|split("\n")[0]) as $k
+              | select($k|test("^<!-- mach-ai:pruefstand v=4 run=[0-9]+ sha=[0-9a-f]{40} neu=status:(fertig|korrektur|blockiert) -->$"))
+              | ($k|split(" ")) as $t
+              | [.id, .created_at, .updated_at, ($t[3]|ltrimstr("run=")), ($t[4]|ltrimstr("sha=")), ($t[5]|ltrimstr("neu="))] | @tsv') || return 1
+            z=$(awk -F'\t' -v s="$sha" '$5==s' <<< "$zeilen" | tail -1)
+            [ -z "$z" ] && return 0
+            IFS=$'\t' read -r cid cre upd rid _ zneu <<< "$z"
+            [ "$cre" = "$upd" ] || { echo "Nachweis $cid bearbeitet - ungueltig." >&2; return 0; }
+            anz=$(awk -F'\t' -v r="$rid" '$4==r' <<< "$zeilen" | wc -l)
+            [ "$anz" -eq 1 ] || { echo "Mehrere Nachweise fuer Lauf $rid - ungueltig." >&2; return 0; }
+            meta=$(gh api "repos/$R/actions/runs/$rid" --jq '[.path, .head_branch, .event, .run_started_at, .updated_at, (.run_attempt // 1)] | @tsv') || return 1
+            IFS=$'\t' read -r mpfad mzweig mereig mstart mende mversuch <<< "$meta"
+            [ "$mversuch" = 1 ] || return 0
+            [[ "$mpfad" =~ ^\.github/workflows/pruefstand\.yml(@(refs/heads/)?main)?$ ]] || return 0
+            [ "$mzweig" = main ] || return 0
+            [[ "$mereig" =~ $ERLAUBT_EREIGNIS ]] || return 0
+            # Zeitfenster (ISO-8601 UTC ist lexikografisch vergleichbar); Ende ist >= Kommentarzeit
+            [[ ! "$cre" < "$mstart" ]] || return 0
+            [ "$rid" = "${GITHUB_RUN_ID:-}" ] || [[ ! "$cre" > "$mende" ]] || return 0
+            echo "$zneu"
+          }
+          # Gültige Zuordnung PR -> Issue (Punkt 5): Branch claude/a-N, Titel [A-N], Autor, kein Fork,
+          # Issue offen und "freigegeben" zuletzt von MACH-AI-Chef gesetzt. Gibt N aus, sonst nichts.
+          zuordnung() {
+            local zweig="$1" titel="$2" autor="$3" repo="$4" n t f
+            [[ "$zweig" =~ ^claude/a-([1-9][0-9]*)$ ]] || return 0; n="${BASH_REMATCH[1]}"
+            [[ "$titel" =~ ^\[A-([0-9]+)\] ]] || return 0; t="${BASH_REMATCH[1]}"
+            [ "$n" = "$t" ] && [ "$autor" = "$ENTWICKLER" ] && [ "$repo" = "$R" ] || return 0
+            f=$(gh api "repos/$R/issues/$n" --jq 'select(.state=="open" and (.pull_request|not)) | [.labels[].name] | index("freigegeben") != null') || return 1
+            [ "$f" = true ] || return 0
+            f=$(gh api "repos/$R/issues/$n/events?per_page=100" --paginate \
+                 --jq '.[] | select(.event=="labeled" and .label.name=="freigegeben") | .actor.login' | tail -1) || return 1
+            [ "$f" = "$CHEF" ] || return 0
+            echo "$n"
+          }
+          # Korrekturrunden = Anzahl "labeled status:korrektur" durch github-actions[bot] (unveränderbar)
+          runden() {
+            gh api "repos/$R/issues/$1/events?per_page=100" --paginate \
+              --jq '[.[] | select(.event=="labeled" and .label.name=="status:korrektur" and .actor.login=="github-actions[bot]")] | length' \
+              | awk '{s+=$1} END {print s+0}'
           }
 
-          # A) Fertigmeldungen invalidieren, wenn inzwischen ein neuer Commit kam
-          for n in $fertig; do
-            head=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
-            # API-Fehler -> auslassen; fehlender Nachweis (leer) -> sicherheitshalber zurueck auf Pruefung
-            if ! kommentare=$(gh api "repos/${GH_REPO}/issues/$n/comments" --paginate \
-                 --jq '.[] | select(.user.login=="github-actions[bot]") | .body'); then
+          # ---------- 2) Je relevantem PR: abgleichen oder prüfen ----------
+          while IFS=$'\x1f' read -r n sha zweig hrepo autor titel lbl basis; do
+            grep -qxF -- "$n" <<< "$relevant" || continue
+            echo "== PR #$n"
+            lbl=$(tr ',' '\n' <<< "$lbl")
+            if ! issue=$(zuordnung "$zweig" "$titel" "$autor" "$hrepo"); then echo "API-Fehler Zuordnung - PR #$n unveraendert."; continue; fi
+            if ! neu_nw=$(nachweis "$n" "$sha"); then echo "API-Fehler Nachweis - PR #$n unveraendert."; continue; fi
+
+            # Ziel muss main sein (Nachweis ist nur an den Head gebunden; Umhaengen der Basis entwertet ihn)
+            if [ "$basis" != main ]; then
+              if ! hat_label "$lbl" status:blockiert; then
+                setze_status "$n" "" status:blockiert chef-entscheidung || true
+              fi
               continue
             fi
-            geprueft=$(printf '%s\n' "$kommentare" | grep -oE '^<!-- mach-ai:pruefstand sha=[0-9a-f]{40} ' | tail -1 | grep -oE '[0-9a-f]{40}' || true)
-            if [ "$geprueft" != "$head" ]; then
-              titel=$(gh pr view "$n" --json title --jq .title) || continue
-              issue=$(printf '%s' "$titel" | grep -oE '^\[A-[0-9]+\]' | grep -oE '[0-9]+' || true)
-              setze_status "$n" "$issue" status:fertig status:pruefung ""
-              schreibe pr comment "$n" --body "**Pruefstand:** Fertigmeldung ohne passenden Pruefnachweis fuer \`${head:0:7}\` (neuer Commit oder Nachweis fehlt) - zurueck auf status:pruefung."
+            # 2a) Abgleich nach Teilabbruch: gültiger Nachweis für den aktuellen Head ist maßgeblich (Punkt 3)
+            if [ -n "$neu_nw" ]; then
+              extra=""; [ "$neu_nw" = status:blockiert ] && extra=chef-entscheidung
+              setze_status "$n" "$issue" "$neu_nw" "$extra" || echo "Abgleich unvollstaendig - naechster Lauf."
+              continue
             fi
-          done
+            # 2b) Endzustand ohne gültigen Nachweis: fertig ist unzulässig -> zurück zur Prüfung
+            if hat_label "$lbl" status:fertig; then
+              setze_status "$n" "$issue" status:pruefung "" || continue
+              lbl="status:pruefung"
+            fi
+            hat_label "$lbl" status:pruefung || continue
 
-          # B) PRs in Pruefung auswerten
-          for n in $prs; do
-            echo "== PR #$n"
-            sha=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
-            body=$(gh pr view "$n" --json body --jq .body) || continue
-            titel=$(gh pr view "$n" --json title --jq .title) || continue
-            runde=$(printf '%s' "$body" | grep -oE 'mach-ai:runde=[0-9]+' | tail -1 | cut -d= -f2 || true)
-            runde=${runde:-0}
-            issue=$(printf '%s' "$titel" | grep -oE '^\[A-[0-9]+\]' | grep -oE '[0-9]+' || true)
+            # 2c) Prüfung
+            grund=""; neu=""; extra=""
+            if [ -z "$issue" ]; then
+              neu=status:blockiert; extra=chef-entscheidung; grund="Zuordnung ungueltig (Branch/Titel/Autor/Freigabe)"
+            fi
+            if ! dateien=$(gh api "repos/$R/pulls/$n/files?per_page=100" --paginate \
+                 --jq '.[] | [.status, .filename, (.previous_filename // "")] | @tsv'); then
+              echo "Dateiliste nicht abrufbar - unveraendert."; continue
+            fi
+            verboten=""; testaenderung=""; testhinweis=""
+            while IFS=$'\t' read -r fst fname fprev; do
+              [ -z "$fname" ] && continue
+              for p in "$fname" "$fprev"; do
+                [ -z "$p" ] && continue
+                if [[ ! "$p" =~ ^(stahl|tests)/[A-Za-z0-9_./-]+$ ]] || [[ "$p" == */.* ]] || [ "$p" = tests/__init__.py ] \
+                   || [[ "$p" =~ (sitecustomize|usercustomize|conftest)\.py$|\.pth$ ]]; then
+                  verboten="$verboten $(tr -cd 'A-Za-z0-9._/-' <<< "$p")"
+                fi
+              done
+              # Geänderte Testdateien sind erlaubt (die unveränderten main-Tests laufen zusätzlich);
+              # gelöschte oder umbenannte Tests sind es nicht.
+              if [[ "$fname" == tests/* ]] && [ "$fst" = removed ]; then testaenderung="$testaenderung $(tr -cd 'A-Za-z0-9._/-' <<< "$fname")"; fi
+              if [[ "$fprev" == tests/* ]]; then testaenderung="$testaenderung $(tr -cd 'A-Za-z0-9._/-' <<< "$fprev")"; fi
+              if [[ "$fname" == tests/* ]] && [ "$fst" = modified ]; then testhinweis=" (bestehende Tests erweitert; main-Tests liefen unveraendert)"; fi
+            done <<< "$dateien"
+            if [ -z "$neu" ] && [ -n "$verboten" ]; then
+              neu=status:blockiert; extra=chef-entscheidung; grund="Unzulaessige Dateien:$(cut -c1-300 <<< "$verboten")"
+            fi
+            if [ -z "$neu" ] && [ -n "$testaenderung" ]; then
+              neu=status:blockiert; extra=chef-entscheidung; grund="Bestehende Tests geloescht oder umbenannt:$(cut -c1-300 <<< "$testaenderung")"
+            fi
 
-            # 1) Schutzdateien (neuer UND bisheriger Pfad bei Umbenennungen); API-Fehler -> PR auslassen
-            if ! dateien=$(gh api "repos/${GH_REPO}/pulls/$n/files" --paginate \
-                 --jq '.[] | .filename, (.previous_filename // empty)'); then
-              echo "Dateiliste nicht abrufbar - PR #$n bleibt unveraendert."; continue
-            fi
-            schutz=$(printf '%s\n' "$dateien" | grep -E '^(CLAUDE\.md|AGENTS\.md|PROTOKOLL\.md|\.github/)' || true)
-            # Fuer den Kommentar nur harmlose Zeichen (kein @, :, =, Leerzeichen, Markdown), hoechstens 20 Pfade
-            schutz_anzeige=$(printf '%s\n' "$schutz" | tr -cd 'A-Za-z0-9._/\n-' | head -20 | paste -sd' ' || true)
+            tests=""; codex=""; befunde=0
+            if [ -z "$neu" ]; then
+              # Tests: PR-Tests UND unveränderte Tests aus main gegen den PR-Code; ohne Netz, nur lesend
+              if [ ! -d repo ] && ! git clone --quiet "https://github.com/$R.git" repo; then echo "Klon fehlgeschlagen."; continue; fi
+              if ! (cd repo && git fetch --quiet origin "pull/$n/head" main && git checkout --quiet --force "$sha"); then echo "Stand nicht abrufbar."; continue; fi
+              rm -rf haupt && mkdir haupt
+              if ! git -C repo archive origin/main tests | tar -x -C haupt; then echo "Haupttests nicht lesbar."; continue; fi
+              t1=0; t2=0
+              timeout 300 docker run --rm --network none --pids-limit 256 --memory 1g -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/repo:/w:ro" -w /w \
+                python:3.12-slim python -B -m unittest discover -s tests -t . > "pr_$n.log" 2>&1 || t1=$?
+              timeout 300 docker run --rm --network none --pids-limit 256 --memory 1g -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/repo:/w:ro" -v "$PWD/haupt:/h:ro" -w /w \
+                python:3.12-slim python -B -m unittest discover -s /h/tests -t /h > "haupt_$n.log" 2>&1 || t2=$?
+              # Testausgabe nicht ins Protokoll (keine Fremdtexte im Log); nur Ergebnis
+              case "$t1$t2" in *125*|*126*|*127*) echo "Container nicht startbar - unveraendert."; continue ;; esac
+              # Hürde gegen vorzeitiges Beenden durch PR-Code: Erfolg nur mit vollständiger unittest-Zusammenfassung
+              vollstaendig() { grep -qE '^Ran [1-9][0-9]* tests? in ' "$1" && grep -qE '^OK( |$)' <<< "$(tail -n 3 "$1")"; }
+              if [ "$t1" = 0 ] && ! vollstaendig "pr_$n.log"; then t1=90; fi
+              if [ "$t2" = 0 ] && ! vollstaendig "haupt_$n.log"; then t2=90; fi
+              if [ "$t1" = 0 ] && [ "$t2" = 0 ]; then tests=gruen; else tests="rot(pr=$t1,haupt=$t2)"; fi
 
-            # 2) Tests im Container ohne Netz, ohne Token, Repo nur lesend
-            # Klon erst hier, und nur einmal je Lauf
-            if [ ! -d repo ] && ! git clone --quiet "https://github.com/${GH_REPO}.git" repo; then
-              echo "Klon fehlgeschlagen - PR #$n bleibt unveraendert."; continue
-            fi
-            if ! (cd repo && git fetch --quiet origin "pull/$n/head" && git checkout --quiet --force "$sha"); then
-              echo "Stand $sha nicht abrufbar - PR #$n bleibt unveraendert."; continue
-            fi
-            trc=0
-            docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD/repo:/w:ro" -w /w \
-                 python:3.12-slim python -B -m unittest discover -s tests -t . > "test_$n.log" 2>&1 || trc=$?
-            # Testausgabe nicht als Workflow-Befehle (::...::) interpretieren lassen
-            tok=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
-            echo "::stop-commands::$tok"; tail -5 "test_$n.log" || true; echo "::$tok::"
-            case "$trc" in
-              0) tests=gruen ;;
-              125|126|127) echo "Container nicht startbar (rc=$trc) - PR #$n bleibt unveraendert."; continue ;;
-              *) tests=rot ;;
-            esac
-
-            # 3) Codex-Review genau fuer diesen Stand (nur Bot, nur Typ Bot); Seiten korrekt zusammenfassen
-            if ! rids=$(gh api "repos/${GH_REPO}/pulls/$n/reviews" --paginate \
-                 --jq ".[] | select(.user.login==\"${CODEX_BOT}\" and .user.type==\"Bot\" and .commit_id==\"$sha\") | .id"); then
-              echo "Reviews nicht abrufbar - PR #$n bleibt unveraendert."; continue
-            fi
-            rid=$(printf '%s\n' "$rids" | grep -E '^[0-9]+$' | tail -1 || true)
-            if [ -z "$rid" ]; then
-              # Ohne Befund antwortet Codex nicht mit einem Review, sondern mit einem Kommentar
-              # "Codex Review: Didn't find any major issues ... Reviewed commit: `<10 Zeichen SHA>`".
-              if ! sauber=$(gh api "repos/${GH_REPO}/issues/$n/comments" --paginate \
-                   --jq ".[] | select(.user.login==\"${CODEX_BOT}\" and .user.type==\"Bot\" and (.body | test(\"find any major issues\")) and (.body | contains(\"${sha:0:10}\"))) | .id"); then
-                echo "Codex-Kommentare nicht abrufbar - PR #$n bleibt unveraendert."; continue
+              # Codex-Ergebnis genau für diesen Head (Punkt 4)
+              if ! rv=$(gh api "repos/$R/pulls/$n/reviews?per_page=100" --paginate \
+                   --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\" and .commit_id==\"$sha\") | [.id, .state, ((.body // \"\")|test(\"P0|P1\"))] | @tsv"); then
+                echo "Reviews nicht abrufbar - unveraendert."; continue
               fi
-              if ! grep -qE '^[0-9]+$' <<< "$sauber"; then
-                if [ "$tests" = gruen ] && [ -z "$schutz" ]; then
-                  echo "Noch kein Codex-Ergebnis fuer $sha - warte."; continue
+              if [ -n "$rv" ]; then
+                codex=befund
+                while IFS=$'\t' read -r rid rstate rbody; do
+                  [ -z "$rid" ] && continue
+                  if ! rk=$(gh api "repos/$R/pulls/$n/reviews/$rid/comments?per_page=100" --paginate \
+                       --jq '.[] | [ (.body|test("P0|P1")), (.created_at==.updated_at) ] | @tsv'); then
+                    echo "Review-Kommentare nicht abrufbar - unveraendert."; continue 2
+                  fi
+                  k=$(grep -c . <<< "$rk" || true)
+                  p=$(grep -c '^true' <<< "$rk" || true)
+                  b=$(grep -c $'\tfalse$' <<< "$rk" || true)
+                  [ "$rbody" = true ] && p=$((p+1))
+                  [ "$rstate" = CHANGES_REQUESTED ] && p=$((p+1))
+                  # Review ohne verbliebene Kommentare (gelöscht?) oder bearbeitete Kommentare: fail-closed
+                  [ "$k" -eq 0 ] && p=$((p+1))
+                  [ "$b" -gt 0 ] && p=$((p+1))
+                  befunde=$((befunde+p))
+                done <<< "$rv"
+                [ "$befunde" -eq 0 ] && codex=sauber_mit_hinweisen
+              else
+                pref="${sha:0:10}"
+                if ! sauber=$(gh api "repos/$R/issues/$n/comments?per_page=100" --paginate \
+                     --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\" and .created_at==.updated_at and (.body|test(\"^<!-- codex-review-receipt:v1 -->\")) and (.body|test(\"(^|\\n)Codex Review: Didn.t find any major issues\")) and (.body|test(\"Reviewed commit:[*]{0,2} .$pref.\"))) | .id"); then
+                  echo "Codex-Kommentare nicht abrufbar - unveraendert."; continue
+                fi
+                if grep -qE '^[0-9]+$' <<< "$sauber"; then
+                  if ! gleich=$(gh api "repos/$R/pulls/$n/commits?per_page=100" --paginate --jq ".[] | select(.sha|startswith(\"$pref\")) | .sha"); then
+                    echo "Commits nicht abrufbar - unveraendert."; continue
+                  fi
+                  if [ "$(grep -c . <<< "$gleich")" -eq 1 ]; then codex=sauber; else codex=mehrdeutig; fi
+                else
+                  codex=offen
                 fi
               fi
-              befunde=0
-            else
-              if ! treffer=$(gh api "repos/${GH_REPO}/pulls/$n/reviews/$rid/comments" --paginate \
-                   --jq '.[] | select(.body | test("P0|P1")) | .id'); then
-                echo "Review-Kommentare nicht abrufbar - PR #$n bleibt unveraendert."; continue
-              fi
-              befunde=$(printf '%s\n' "$treffer" | grep -cE '^[0-9]+$' || true)
-            fi
 
-            # 4) Entscheidung
-            if [ -n "$schutz" ]; then
-              neu=status:blockiert; extra=chef-entscheidung; grund="Schutzdatei geaendert: $schutz_anzeige"
-            elif [ "$tests" = rot ] || [ "$befunde" -gt 0 ]; then
-              if [ "$runde" -ge 2 ]; then
-                neu=status:blockiert; extra=chef-entscheidung; grund="Rundengrenze 2 erreicht (Tests: $tests, Codex P0/P1: $befunde)"
+              # Gegenprobe mit dem maschinenlesbaren Codex-Status (Zusammenfassung mit voller Commit-SHA):
+              # offene Befunde -> Befund; Prüfung für diesen Commit noch nicht abgeschlossen -> warten.
+              if ! zst=$(gh api "repos/$R/issues/$n/comments?per_page=100" --paginate \
+                   --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\") | (.body | split(\"codex-review-state:v1 \")[1]? // \"\" | split(\" -->\")[0] | fromjson? | .code_review) | select(.commit_sha==\"$sha\") | [.status, (.has_unresolved_findings|tostring)] | @tsv"); then
+                echo "Codex-Status nicht abrufbar - unveraendert."; continue
+              fi
+              if grep -q $'\ttrue$' <<< "$zst"; then
+                codex=befund; befunde=$((befunde+1))
+              elif [ "$codex" = sauber ] && [ -n "$zst" ] && ! grep -q $'^completed\t' <<< "$zst"; then
+                codex=offen
+              fi
+
+              # Runden je Aufgabe (Issue) zaehlen, nicht je PR: neuer PR setzt den Zaehler nicht zurueck
+              if ! r=$(runden "$n") || ! ri=$(runden "$issue"); then echo "Ereignisse nicht abrufbar - unveraendert."; continue; fi
+              [ "$ri" -gt "$r" ] && r=$ri
+              if [ "$codex" = mehrdeutig ]; then
+                neu=status:blockiert; extra=chef-entscheidung; grund="Codex-Ergebnis nicht eindeutig dem Commit zuordenbar"
+              elif [ "$tests" != gruen ] || [ "$codex" = befund ]; then
+                if [ "$r" -ge 2 ]; then neu=status:blockiert; extra=chef-entscheidung; grund="Rundengrenze 2 (Tests: $tests, Codex-Befunde: $befunde)"
+                else neu=status:korrektur; grund="Tests: $tests, Codex-Befunde: $befunde"; fi
+              elif [ "$codex" = offen ]; then
+                echo "Noch kein Codex-Ergebnis fuer $sha - warte."; continue
               else
-                neu=status:korrektur; extra=""; grund="Tests: $tests, Codex P0/P1: $befunde"
+                neu=status:fertig; grund="Tests gruen (PR und main), Codex ohne P0/P1 - wartet auf Christophs Merge$testhinweis"
               fi
-            else
-              neu=status:fertig; extra=""; grund="Tests gruen, Codex ohne P0/P1 - wartet auf Christophs Merge"
             fi
 
-            # 5) Nur setzen, wenn der geprüfte Stand noch aktuell ist
-            jetzt=$(gh pr view "$n" --json headRefOid --jq .headRefOid) || continue
-            if [ "$jetzt" != "$sha" ]; then
-              echo "Neuer Commit waehrend der Pruefung - PR #$n wird im naechsten Lauf geprueft."; continue
-            fi
-            # Doppelauswertung vermeiden: nur setzen, wenn der PR noch status:pruefung traegt
-            lbl=$(gh api "repos/${GH_REPO}/issues/$n/labels" --jq '.[].name') || continue
-            if ! grep -qxF status:pruefung <<< "$lbl"; then
-              echo "PR #$n traegt nicht mehr status:pruefung - unveraendert."; continue
-            fi
-            setze_status "$n" "$issue" status:pruefung "$neu" "$extra"
-            schreibe pr comment "$n" --body "<!-- mach-ai:pruefstand sha=$sha tests=$tests codex_befunde=$befunde runde=$runde -->
+            # Stand noch aktuell und noch in Prüfung?
+            akt=$(gh api "repos/$R/pulls/$n" --jq '[.head.sha, ([.labels[].name]|index("status:pruefung") != null)] | @tsv') || continue
+            [ "$akt" = "$sha"$'\t'"true" ] || { echo "PR #$n hat sich geaendert - naechster Lauf."; continue; }
+
+            # Erst Nachweis (Absicht), dann Labels. Bricht es dazwischen ab, gleicht der nächste Lauf an.
+            schreibe -X POST "repos/$R/issues/$n/comments" -f body="<!-- mach-ai:pruefstand v=4 run=${GITHUB_RUN_ID} sha=$sha neu=$neu -->
           **Pruefstand** fuer \`${sha:0:7}\`: **$neu** - $grund"
+            setze_status "$n" "$issue" "$neu" "$extra" || echo "Labels unvollstaendig - naechster Lauf gleicht an."
+          done <<< "$prs_tsv"
+
+          # ---------- 3) Issues mit status:fertig ohne gueltig fertigen PR -> zurueck auf pruefung ----------
+          for i in $fertig_i; do
+            ok=""
+            while IFS=$'\x1f' read -r n sha zweig _ _ _ _ basis; do
+              [ "$zweig" = "claude/a-$i" ] && [ "$basis" = main ] || continue
+              [ "$(nachweis "$n" "$sha")" = status:fertig ] && ok=1
+            done <<< "$prs_tsv"
+            [ -n "$ok" ] || setze_status "$i" "" status:pruefung "" || true
           done
