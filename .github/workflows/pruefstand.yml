@@ -89,12 +89,13 @@ jobs:
             for ziel in "$1" "$2"; do
               [ -z "$ziel" ] && continue
               aktuell=$(gh api "repos/$R/issues/$ziel/labels?per_page=100" --jq '.[].name') || return 1
+              # Erst das neue Label setzen, dann die alten entfernen: bei Abbruch bleibt der PR auffindbar
+              hat_label "$aktuell" "$3" || schreibe -X POST "repos/$R/issues/$ziel/labels" -f "labels[]=$3" || return 1
               for l in $STATUS_ALLE; do
                 if [ "$l" != "$3" ] && hat_label "$aktuell" "$l"; then
                   schreibe -X DELETE "repos/$R/issues/$ziel/labels/$(urlkod "$l")"
                 fi
               done
-              hat_label "$aktuell" "$3" || schreibe -X POST "repos/$R/issues/$ziel/labels" -f "labels[]=$3"
               if [ -n "${4:-}" ] && ! hat_label "$aktuell" "$4"; then
                 schreibe -X POST "repos/$R/issues/$ziel/labels" -f "labels[]=$4"
               fi
@@ -235,6 +236,15 @@ jobs:
             # Ziel muss main sein (Nachweis ist nur an den Head gebunden; Umhaengen der Basis entwertet ihn)
             if [ "$basis" != main ]; then
               if ! hat_label "$lbl" status:blockiert; then
+                setze_status "$n" "" status:blockiert chef-entscheidung || true
+              fi
+              continue
+            fi
+            # Zuordnung muss auch fuer vorhandene Nachweise noch gelten (Freigabe entzogen, Issue zu, Titel geaendert)
+            # (Erstbewertung ohne Nachweis laeuft weiter unten mit begruendetem Nachweis-Kommentar.)
+            if [ -z "$issue" ] && { [ -n "$neu_nw" ] || ! hat_label "$lbl" status:pruefung; }; then
+              if ! hat_label "$lbl" status:blockiert || ! hat_label "$lbl" chef-entscheidung \
+                 || [ "$(grep -c '^status:' <<< "$lbl")" -ne 1 ]; then
                 setze_status "$n" "" status:blockiert chef-entscheidung || true
               fi
               continue
@@ -384,8 +394,9 @@ jobs:
           # ---------- 3) Issues mit status:fertig ohne gueltig fertigen PR -> zurueck auf pruefung ----------
           for i in $fertig_i; do
             ok=""
-            while IFS=$'\x1f' read -r n sha zweig _ _ _ _ basis; do
+            while IFS=$'\x1f' read -r n sha zweig hrepo autor titel _ basis; do
               [ "$zweig" = "claude/a-$i" ] && [ "$basis" = main ] || continue
+              [ "$(zuordnung "$zweig" "$titel" "$autor" "$hrepo")" = "$i" ] || continue
               [ "$(nachweis "$n" "$sha")" = status:fertig ] && ok=1
             done <<< "$prs_tsv"
             [ -n "$ok" ] || setze_status "$i" "" status:pruefung "" || true
