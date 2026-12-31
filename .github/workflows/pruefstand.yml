@@ -74,6 +74,8 @@ jobs:
           }
           urlkod() { jq -rn --arg s "$1" '$s|@uri'; }
           hat_label() { grep -qxF -- "$2" <<< "$1"; }   # $1=Labelliste $2=Label
+          # Sauber blockiert = status:blockiert + chef-entscheidung und kein weiteres Status-Label
+          sauber_blockiert() { hat_label "$1" status:blockiert && hat_label "$1" chef-entscheidung && [ "$(grep -c '^status:' <<< "$1")" -eq 1 ]; }
 
           # Re-runs fuehren den Workflow-Code des urspruenglichen Commits aus -> nur Erstlauf mit aktueller Fassung
           [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ] || { echo "Re-run (Versuch $GITHUB_RUN_ATTEMPT) - keine Aenderungen."; exit 0; }
@@ -235,7 +237,7 @@ jobs:
 
             # Ziel muss main sein (Nachweis ist nur an den Head gebunden; Umhaengen der Basis entwertet ihn)
             if [ "$basis" != main ]; then
-              if ! hat_label "$lbl" status:blockiert; then
+              if ! sauber_blockiert "$lbl"; then
                 setze_status "$n" "" status:blockiert chef-entscheidung || true
               fi
               continue
@@ -243,8 +245,7 @@ jobs:
             # Zuordnung muss auch fuer vorhandene Nachweise noch gelten (Freigabe entzogen, Issue zu, Titel geaendert)
             # (Erstbewertung ohne Nachweis laeuft weiter unten mit begruendetem Nachweis-Kommentar.)
             if [ -z "$issue" ] && { [ -n "$neu_nw" ] || ! hat_label "$lbl" status:pruefung; }; then
-              if ! hat_label "$lbl" status:blockiert || ! hat_label "$lbl" chef-entscheidung \
-                 || [ "$(grep -c '^status:' <<< "$lbl")" -ne 1 ]; then
+              if ! sauber_blockiert "$lbl"; then
                 setze_status "$n" "" status:blockiert chef-entscheidung || true
               fi
               continue
@@ -393,11 +394,15 @@ jobs:
 
           # ---------- 3) Issues mit status:fertig ohne gueltig fertigen PR -> zurueck auf pruefung ----------
           for i in $fertig_i; do
-            ok=""
+            ok=""; fehler=""
             while IFS=$'\x1f' read -r n sha zweig hrepo autor titel _ basis; do
               [ "$zweig" = "claude/a-$i" ] && [ "$basis" = main ] || continue
-              [ "$(zuordnung "$zweig" "$titel" "$autor" "$hrepo")" = "$i" ] || continue
-              [ "$(nachweis "$n" "$sha")" = status:fertig ] && ok=1
+              # Lesefehler -> Issue unveraendert lassen (nicht wie ungueltig behandeln)
+              if ! zi=$(zuordnung "$zweig" "$titel" "$autor" "$hrepo"); then fehler=1; continue; fi
+              [ "$zi" = "$i" ] || continue
+              if ! zn=$(nachweis "$n" "$sha"); then fehler=1; continue; fi
+              [ "$zn" = status:fertig ] && ok=1
             done <<< "$prs_tsv"
+            if [ -n "$fehler" ] && [ -z "$ok" ]; then echo "API-Fehler beim Abgleich von Issue #$i - unveraendert."; continue; fi
             [ -n "$ok" ] || setze_status "$i" "" status:pruefung "" || true
           done
