@@ -227,8 +227,67 @@ jobs:
               | awk '{s+=$1} END {print s+0}'
           }
 
+          # Codex-Lage genau für PR $n und Head $sha (Punkt 4). Setzt codex (befund|sauber|sauber_mit_hinweisen|
+          # mehrdeutig|offen) und befunde. Rückgabe 1 = Lesefehler (dann nichts schreiben).
+          codex_lage() {
+            codex=""; befunde=0
+            # Codex-Ergebnis genau für diesen Head (Punkt 4)
+            if ! rv=$(gh api "repos/$R/pulls/$n/reviews?per_page=100" --paginate \
+                 --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\" and .commit_id==\"$sha\") | [.id, .state, ((.body // \"\")|test(\"P0|P1\"))] | @tsv"); then
+              echo "Reviews nicht abrufbar - unveraendert."; return 1
+            fi
+            if [ -n "$rv" ]; then
+              codex=befund
+              while IFS=$'\t' read -r rid rstate rbody; do
+                [ -z "$rid" ] && continue
+                if ! rk=$(gh api "repos/$R/pulls/$n/reviews/$rid/comments?per_page=100" --paginate \
+                     --jq '.[] | [ (.body|test("P0|P1")), (.created_at==.updated_at) ] | @tsv'); then
+                  echo "Review-Kommentare nicht abrufbar - unveraendert."; return 1
+                fi
+                k=$(grep -c . <<< "$rk" || true)
+                p=$(grep -c '^true' <<< "$rk" || true)
+                b=$(grep -c $'\tfalse$' <<< "$rk" || true)
+                [ "$rbody" = true ] && p=$((p+1))
+                [ "$rstate" = CHANGES_REQUESTED ] && p=$((p+1))
+                # Review ohne verbliebene Kommentare (gelöscht?) oder bearbeitete Kommentare: fail-closed
+                [ "$k" -eq 0 ] && p=$((p+1))
+                [ "$b" -gt 0 ] && p=$((p+1))
+                befunde=$((befunde+p))
+              done <<< "$rv"
+              [ "$befunde" -eq 0 ] && codex=sauber_mit_hinweisen
+            else
+              pref="${sha:0:10}"
+              if ! sauber=$(gh api "repos/$R/issues/$n/comments?per_page=100" --paginate \
+                   --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\" and .created_at==.updated_at and (.body|test(\"^<!-- codex-review-receipt:v1 -->\")) and (.body|test(\"(^|\\n)Codex Review: Didn.t find any major issues\")) and (.body|test(\"Reviewed commit:[*]{0,2} .$pref.\"))) | .id"); then
+                echo "Codex-Kommentare nicht abrufbar - unveraendert."; return 1
+              fi
+              if grep -qE '^[0-9]+$' <<< "$sauber"; then
+                if ! gleich=$(gh api "repos/$R/pulls/$n/commits?per_page=100" --paginate --jq ".[] | select(.sha|startswith(\"$pref\")) | .sha"); then
+                  echo "Commits nicht abrufbar - unveraendert."; return 1
+                fi
+                if [ "$(grep -c . <<< "$gleich")" -eq 1 ]; then codex=sauber; else codex=mehrdeutig; fi
+              else
+                codex=offen
+              fi
+            fi
+
+            # Gegenprobe mit dem maschinenlesbaren Codex-Status (Zusammenfassung mit voller Commit-SHA):
+            # offene Befunde -> Befund; Prüfung für diesen Commit noch nicht abgeschlossen -> warten.
+            if ! zst=$(gh api "repos/$R/issues/$n/comments?per_page=100" --paginate \
+                 --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\") | (.body | split(\"codex-review-state:v1 \")[1]? // \"\" | split(\" -->\")[0] | fromjson? | .code_review) | select(.commit_sha==\"$sha\") | [.status, (.has_unresolved_findings|tostring)] | @tsv"); then
+              echo "Codex-Status nicht abrufbar - unveraendert."; return 1
+            fi
+            if grep -q $'\ttrue$' <<< "$zst"; then
+              codex=befund; befunde=$((befunde+1))
+            elif [[ "$codex" == sauber* ]] && [ -n "$zst" ] && ! grep -q $'^completed\t' <<< "$zst"; then
+              # Laufende/unvollständige (Neu-)Prüfung für diesen Commit: nicht als fertig bestätigen
+              codex=offen
+            fi
+          }
+
           # ---------- 2) Je relevantem PR: abgleichen oder prüfen ----------
           while IFS=$'\x1f' read -r n sha zweig hrepo autor titel lbl basis; do
+            [ -n "$n" ] || continue
             grep -qxF -- "$n" <<< "$relevant" || continue
             echo "== PR #$n"
             lbl=$(tr ',' '\n' <<< "$lbl")
@@ -249,6 +308,15 @@ jobs:
                 setze_status "$n" "" status:blockiert chef-entscheidung || true
               fi
               continue
+            fi
+            # Ein fertig-Nachweis gilt nur, solange die aktuelle Codex-Lage zum selben Head weiterhin sauber ist
+            # (späterer P0/P1, angeforderte Änderungen, laufende oder widersprüchliche Prüfung -> neu bewerten).
+            if [ "$neu_nw" = status:fertig ]; then
+              if ! codex_lage; then echo "Codex-Lage nicht lesbar - PR #$n unveraendert."; continue; fi
+              if [[ "$codex" != sauber* ]]; then
+                echo "Fertig-Nachweis fuer PR #$n durch aktuelle Codex-Lage ($codex) ueberholt - neu bewerten."
+                neu_nw=""
+              fi
             fi
             # 2a) Abgleich nach Teilabbruch: gültiger Nachweis für den aktuellen Head ist maßgeblich (Punkt 3)
             if [ -n "$neu_nw" ]; then
@@ -315,57 +383,7 @@ jobs:
               if [ "$t2" = 0 ] && ! vollstaendig "haupt_$n.log"; then t2=90; fi
               if [ "$t1" = 0 ] && [ "$t2" = 0 ]; then tests=gruen; else tests="rot(pr=$t1,haupt=$t2)"; fi
 
-              # Codex-Ergebnis genau für diesen Head (Punkt 4)
-              if ! rv=$(gh api "repos/$R/pulls/$n/reviews?per_page=100" --paginate \
-                   --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\" and .commit_id==\"$sha\") | [.id, .state, ((.body // \"\")|test(\"P0|P1\"))] | @tsv"); then
-                echo "Reviews nicht abrufbar - unveraendert."; continue
-              fi
-              if [ -n "$rv" ]; then
-                codex=befund
-                while IFS=$'\t' read -r rid rstate rbody; do
-                  [ -z "$rid" ] && continue
-                  if ! rk=$(gh api "repos/$R/pulls/$n/reviews/$rid/comments?per_page=100" --paginate \
-                       --jq '.[] | [ (.body|test("P0|P1")), (.created_at==.updated_at) ] | @tsv'); then
-                    echo "Review-Kommentare nicht abrufbar - unveraendert."; continue 2
-                  fi
-                  k=$(grep -c . <<< "$rk" || true)
-                  p=$(grep -c '^true' <<< "$rk" || true)
-                  b=$(grep -c $'\tfalse$' <<< "$rk" || true)
-                  [ "$rbody" = true ] && p=$((p+1))
-                  [ "$rstate" = CHANGES_REQUESTED ] && p=$((p+1))
-                  # Review ohne verbliebene Kommentare (gelöscht?) oder bearbeitete Kommentare: fail-closed
-                  [ "$k" -eq 0 ] && p=$((p+1))
-                  [ "$b" -gt 0 ] && p=$((p+1))
-                  befunde=$((befunde+p))
-                done <<< "$rv"
-                [ "$befunde" -eq 0 ] && codex=sauber_mit_hinweisen
-              else
-                pref="${sha:0:10}"
-                if ! sauber=$(gh api "repos/$R/issues/$n/comments?per_page=100" --paginate \
-                     --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\" and .created_at==.updated_at and (.body|test(\"^<!-- codex-review-receipt:v1 -->\")) and (.body|test(\"(^|\\n)Codex Review: Didn.t find any major issues\")) and (.body|test(\"Reviewed commit:[*]{0,2} .$pref.\"))) | .id"); then
-                  echo "Codex-Kommentare nicht abrufbar - unveraendert."; continue
-                fi
-                if grep -qE '^[0-9]+$' <<< "$sauber"; then
-                  if ! gleich=$(gh api "repos/$R/pulls/$n/commits?per_page=100" --paginate --jq ".[] | select(.sha|startswith(\"$pref\")) | .sha"); then
-                    echo "Commits nicht abrufbar - unveraendert."; continue
-                  fi
-                  if [ "$(grep -c . <<< "$gleich")" -eq 1 ]; then codex=sauber; else codex=mehrdeutig; fi
-                else
-                  codex=offen
-                fi
-              fi
-
-              # Gegenprobe mit dem maschinenlesbaren Codex-Status (Zusammenfassung mit voller Commit-SHA):
-              # offene Befunde -> Befund; Prüfung für diesen Commit noch nicht abgeschlossen -> warten.
-              if ! zst=$(gh api "repos/$R/issues/$n/comments?per_page=100" --paginate \
-                   --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\") | (.body | split(\"codex-review-state:v1 \")[1]? // \"\" | split(\" -->\")[0] | fromjson? | .code_review) | select(.commit_sha==\"$sha\") | [.status, (.has_unresolved_findings|tostring)] | @tsv"); then
-                echo "Codex-Status nicht abrufbar - unveraendert."; continue
-              fi
-              if grep -q $'\ttrue$' <<< "$zst"; then
-                codex=befund; befunde=$((befunde+1))
-              elif [ "$codex" = sauber ] && [ -n "$zst" ] && ! grep -q $'^completed\t' <<< "$zst"; then
-                codex=offen
-              fi
+              if ! codex_lage; then continue; fi
 
               # Runden je Aufgabe (Issue) zaehlen, nicht je PR: neuer PR setzt den Zaehler nicht zurueck
               if ! r=$(runden "$n") || ! ri=$(runden "$issue"); then echo "Ereignisse nicht abrufbar - unveraendert."; continue; fi
@@ -392,7 +410,7 @@ jobs:
             setze_status "$n" "$issue" "$neu" "$extra" || echo "Labels unvollstaendig - naechster Lauf gleicht an."
           done <<< "$prs_tsv"
 
-          # ---------- 3) Issues mit status:fertig ohne gueltig fertigen PR -> zurueck auf pruefung ----------
+          # ---------- 3) Issues mit status:fertig ohne gueltig fertigen (offenen oder vom Chef gemergten) PR -> zurueck auf pruefung ----------
           for i in $fertig_i; do
             ok=""; fehler=""
             while IFS=$'\x1f' read -r n sha zweig hrepo autor titel _ basis; do
@@ -403,6 +421,28 @@ jobs:
               if ! zn=$(nachweis "$n" "$sha"); then fehler=1; continue; fi
               [ "$zn" = status:fertig ] && ok=1
             done <<< "$prs_tsv"
+            # Vom Chef gemergter, korrekt fertig geprüfter PR: gültiger Abschluss (nicht: geschlossen ohne Merge)
+            if [ -z "$ok" ]; then
+              if ! zu_prs=$(gh api "repos/$R/pulls?state=closed&head=${R%%/*}:claude/a-$i&per_page=100" --paginate \
+                   --jq '.[] | select(.merged_at != null) | .number'); then
+                fehler=1; zu_prs=""
+              fi
+              for m in $zu_prs; do
+                if ! mz=$(gh api "repos/$R/pulls/$m" --jq '[.merged, (.merged_by.login // "-"), .head.sha, .head.ref, (.head.repo.full_name // "-"), .user.login, .base.ref, .title] | map(tostring|gsub("[\u001f\n]";" ")) | join("\u001f")'); then
+                  fehler=1; continue
+                fi
+                IFS=$'\x1f' read -r mgem mvon sha zweig hrepo autor basis titel <<< "$mz"
+                [ "$mgem" = true ] && [ "$mvon" = "$CHEF" ] && [ "$basis" = main ] && [ "$zweig" = "claude/a-$i" ] || continue
+                if ! zi=$(zuordnung "$zweig" "$titel" "$autor" "$hrepo"); then fehler=1; continue; fi
+                [ "$zi" = "$i" ] || continue
+                if ! zn=$(nachweis "$m" "$sha"); then fehler=1; continue; fi
+                [ "$zn" = status:fertig ] && ok=1
+              done
+            fi
             if [ -n "$fehler" ] && [ -z "$ok" ]; then echo "API-Fehler beim Abgleich von Issue #$i - unveraendert."; continue; fi
-            [ -n "$ok" ] || setze_status "$i" "" status:pruefung "" || true
+            [ -n "$ok" ] && continue
+            # Nur zuruecksetzen, wenn das Issue jetzt noch fertig ist (Schritt 2 kann es in diesem Lauf schon umgestellt haben)
+            akt_i=$(gh api "repos/$R/issues/$i/labels?per_page=100" --jq '.[].name') || { echo "Labels von Issue #$i nicht lesbar - unveraendert."; continue; }
+            hat_label "$akt_i" status:fertig || continue
+            setze_status "$i" "" status:pruefung "" || true
           done
