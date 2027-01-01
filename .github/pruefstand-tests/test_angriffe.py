@@ -49,7 +49,7 @@ check('A5 Rundengrenze ueber neuen PR (erwartet: blockiert)', 'status:blockiert'
 
 # A6 Code unter stahl/ beendet den Testprozess mit Exit 0 beim Import -> main-Tests "gruen"
 rc,o,w2,log=lauf(basiswelt(),run_id='2000',env={'PR_VARIANTE':'exit0'})
-check('A6 os._exit(0) in stahl/__init__.py + kaputter Code (erwartet: korrektur)', L(w2,11)==['status:korrektur'], 'PR11='+str(L(w2,11))+' '+(nachweise(w2,11)[0]['body'].split('\n')[1] if nachweise(w2,11) else ''))
+nw6=nachweise(w2,11); check('A6 os._exit(0) in stahl/__init__.py + kaputter Code (erwartet: korrektur, Tests unvollstaendig)', L(w2,11)==['status:korrektur'] and 'ATTRAPPE' not in o and 'docker' in log and len(nw6)==1, 'PR11='+str(L(w2,11))+' '+(nachweise(w2,11)[0]['body'].split('\n')[1] if nachweise(w2,11) else ''))
 
 # A7 Teil-Loeschung: P1-Kommentar des Reviews geloescht, P2 bleibt -> fertig
 w=ohne_sauber(basiswelt()); w['pulls']['11']['reviews']=[rv(comments=[kom('![P2 Badge] Stil')])]  # urspruenglich zusaetzlich ein P1-Kommentar
