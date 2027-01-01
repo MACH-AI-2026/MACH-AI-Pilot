@@ -70,7 +70,7 @@ jobs:
           }
           schreibe() {       # jede Schreiboperation; unmittelbar davor Notbremse
             if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - Abbruch vor Schreibzugriff."; exit 0; fi
-            gh api "$@" >/dev/null
+            if ! gh api "$@" >/dev/null; then FEHLER=$(( ${FEHLER:-0} + 1 )); echo "::warning::Schreibzugriff fehlgeschlagen: ${1:-} ${2:-} ${3:-}"; return 1; fi
           }
           urlkod() { jq -rn --arg s "$1" '$s|@uri'; }
           hat_label() { grep -qxF -- "$2" <<< "$1"; }   # $1=Labelliste $2=Label
@@ -278,7 +278,7 @@ jobs:
               echo "Codex-Status nicht abrufbar - unveraendert."; return 1
             fi
             # Massgeblich fuer "laufend" ist die JUENGSTE Zusammenfassung (nach updated_at); offene Befunde in irgendeiner zaehlen (fail-closed)
-            zst_neu=$(sort <<< "$zst" | tail -n 1)
+            zst_neu=$(LC_ALL=C sort <<< "$zst" | tail -n 1)
             if grep -q $'\ttrue$' <<< "$zst"; then
               codex=befund; befunde=$((befunde+1))
             elif [[ "$codex" == sauber* ]] && [ -n "$zst_neu" ] && ! grep -q $'\tcompleted\t' <<< "$zst_neu"; then
@@ -408,7 +408,7 @@ jobs:
 
             # Erst Nachweis (Absicht), dann Labels. Bricht es dazwischen ab, gleicht der nächste Lauf an.
             schreibe -X POST "repos/$R/issues/$n/comments" -f body="<!-- mach-ai:pruefstand v=4 run=${GITHUB_RUN_ID} sha=$sha neu=$neu -->
-          **Pruefstand** fuer \`${sha:0:7}\`: **$neu** - $grund"
+          **Pruefstand** fuer \`${sha:0:7}\`: **$neu** - $grund" || { echo "Nachweis fuer PR #$n nicht geschrieben - naechster Lauf."; continue; }
             setze_status "$n" "$issue" "$neu" "$extra" || echo "Labels unvollstaendig - naechster Lauf gleicht an."
           done <<< "$prs_tsv"
 
@@ -448,3 +448,9 @@ jobs:
             hat_label "$akt_i" status:fertig || continue
             setze_status "$i" "" status:pruefung "" || true
           done
+          # ---------- 4) Sichtbarkeit: fehlgeschlagene Schreibzugriffe machen den Lauf rot ----------
+          if [ "${FEHLER:-0}" -gt 0 ]; then
+            echo "::error::$FEHLER Schreibzugriff(e) fehlgeschlagen - Zustand wird im naechsten Lauf angeglichen."
+            { echo "### Pruefstand: $FEHLER Schreibzugriff(e) fehlgeschlagen"; echo "Details im Protokoll (Warnungen)."; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 1
+          fi
