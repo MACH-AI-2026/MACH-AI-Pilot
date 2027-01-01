@@ -15,9 +15,11 @@ REIHEN = [
     ('test_codexfix.py', r'CODEXFIX gesamt: (\d+)/(\d+)', None),
     ('test_korrektur3.py', r'KORREKTUR3: (\d+)/(\d+)', None),
     ('test_korrektur4.py', r'KORREKTUR4: (\d+)/(\d+)', None),
+    ('test_korrektur5.py', r'KORREKTUR5: (\d+)/(\d+)', None),
     ('test_live403.py', r'LIVE403: (\d+)/(\d+)', None),
     ('test_v41.py', r'V41: (\d+)/(\d+)', None),
     ('test_fehlerinjektion.py', r'FEHLERINJEKTION: (\d+)/(\d+)', None),
+    ('schreibfehler_sweep.py', r'SCHREIBFEHLER: (\d+)/(\d+)', None),
 ]
 
 
