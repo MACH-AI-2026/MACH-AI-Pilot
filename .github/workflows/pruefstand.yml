@@ -274,12 +274,14 @@ jobs:
             # Gegenprobe mit dem maschinenlesbaren Codex-Status (Zusammenfassung mit voller Commit-SHA):
             # offene Befunde -> Befund; Prüfung für diesen Commit noch nicht abgeschlossen -> warten.
             if ! zst=$(gh api "repos/$R/issues/$n/comments?per_page=100" --paginate \
-                 --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\") | (.body | split(\"codex-review-state:v1 \")[1]? // \"\" | split(\" -->\")[0] | fromjson? | .code_review) | select(.commit_sha==\"$sha\") | [.status, (.has_unresolved_findings|tostring)] | @tsv"); then
+                 --jq ".[] | select(.user.login==\"$CODEX_BOT\" and .user.type==\"Bot\") | .updated_at as \$u | (.body | split(\"codex-review-state:v1 \")[1]? // \"\" | split(\" -->\")[0] | fromjson? | .code_review) | select(.commit_sha==\"$sha\") | [\$u, .status, (.has_unresolved_findings|tostring)] | @tsv"); then
               echo "Codex-Status nicht abrufbar - unveraendert."; return 1
             fi
+            # Massgeblich fuer "laufend" ist die JUENGSTE Zusammenfassung (nach updated_at); offene Befunde in irgendeiner zaehlen (fail-closed)
+            zst_neu=$(sort <<< "$zst" | tail -n 1)
             if grep -q $'\ttrue$' <<< "$zst"; then
               codex=befund; befunde=$((befunde+1))
-            elif [[ "$codex" == sauber* ]] && [ -n "$zst" ] && ! grep -q $'^completed\t' <<< "$zst"; then
+            elif [[ "$codex" == sauber* ]] && [ -n "$zst_neu" ] && ! grep -q $'\tcompleted\t' <<< "$zst_neu"; then
               # Laufende/unvollständige (Neu-)Prüfung für diesen Commit: nicht als fertig bestätigen
               codex=offen
             fi
