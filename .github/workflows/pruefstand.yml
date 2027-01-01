@@ -72,6 +72,16 @@ jobs:
             if bremse_aktiv; then echo "NOTBREMSE aktiv oder nicht pruefbar - Abbruch vor Schreibzugriff."; exit 0; fi
             if ! gh api "$@" >/dev/null; then FEHLER=$(( ${FEHLER:-0} + 1 )); echo "::warning::Schreibzugriff fehlgeschlagen: ${1:-} ${2:-} ${3:-}"; return 1; fi
           }
+          # Fehlgeschlagene Schreibzugriffe machen den Lauf rot - auch bei spaeterem Abbruch mit exit 0 (z. B. Notbremse)
+          fehler_sichtbar() {
+            local rc=$?
+            if [ "$rc" = 0 ] && [ "${FEHLER:-0}" -gt 0 ]; then
+              echo "::error::$FEHLER Schreibzugriff(e) fehlgeschlagen - Zustand wird im naechsten Lauf angeglichen."
+              { echo "### Pruefstand: $FEHLER Schreibzugriff(e) fehlgeschlagen"; echo "Details im Protokoll (Warnungen)."; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              exit 1
+            fi
+          }
+          trap fehler_sichtbar EXIT
           urlkod() { jq -rn --arg s "$1" '$s|@uri'; }
           hat_label() { grep -qxF -- "$2" <<< "$1"; }   # $1=Labelliste $2=Label
           # Sauber blockiert = status:blockiert + chef-entscheidung und kein weiteres Status-Label
@@ -448,9 +458,3 @@ jobs:
             hat_label "$akt_i" status:fertig || continue
             setze_status "$i" "" status:pruefung "" || true
           done
-          # ---------- 4) Sichtbarkeit: fehlgeschlagene Schreibzugriffe machen den Lauf rot ----------
-          if [ "${FEHLER:-0}" -gt 0 ]; then
-            echo "::error::$FEHLER Schreibzugriff(e) fehlgeschlagen - Zustand wird im naechsten Lauf angeglichen."
-            { echo "### Pruefstand: $FEHLER Schreibzugriff(e) fehlgeschlagen"; echo "Details im Protokoll (Warnungen)."; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-            exit 1
-          fi
