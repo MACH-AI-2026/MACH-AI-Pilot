@@ -47,7 +47,7 @@ jobs:
       actions: read
       contents: read
       issues: write
-      pull-requests: read   # Labels und Kommentare laufen über die Issues-API
+      pull-requests: write  # Labels/Kommentare an PRs (auch ueber die Issues-API) brauchen pull-requests: write
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
