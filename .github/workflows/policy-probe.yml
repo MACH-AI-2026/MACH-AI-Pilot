@@ -1,0 +1,16 @@
+# Harmloser Live-Test der Actions-Policy "MACH-AI-Pilot-Workflow-Schutz" (Test T0).
+# Erwartung: Dieser Workflow wird von der Policy BLOCKIERT (Ereignis push ist nicht erlaubt).
+# Er hat keine Rechte, keine Secrets und gibt nur eine Zeile aus.
+name: Policy-Probe
+on:
+  push:
+    branches: [test/policy-probe]
+  pull_request:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "Wenn diese Zeile im Protokoll steht, hat die Policy NICHT gegriffen."
